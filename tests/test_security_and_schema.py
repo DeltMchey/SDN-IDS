@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import io
 import json
 from pathlib import Path
@@ -450,3 +451,118 @@ def test_content_length_preread_413_and_request_entity_too_large(flask_sec_env):
 
 def test_security_flask_stub_does_not_leak():
     assert "flask" not in sys.modules
+
+
+class NonMappingHeaders:
+    """Mimics Werkzeug's EnvironHeaders, which does not inherit from dict or Mapping."""
+
+    def __init__(self, pairs):
+        if isinstance(pairs, dict):
+            self._pairs = list(pairs.items())
+        else:
+            self._pairs = list(pairs)
+
+    def items(self):
+        return iter(self._pairs)
+
+    def get(self, key, default=None):
+        key_lower = key.lower()
+        for k, v in self._pairs:
+            if k.lower() == key_lower:
+                return v
+        return default
+
+
+def test_non_mapping_headers_e2e_hmac_and_mtls(flask_sec_env):
+    assert not isinstance(NonMappingHeaders({}), Mapping)
+    assert not isinstance(NonMappingHeaders({}), dict)
+
+    secret = "non-mapping-headers-hmac-secret-01"
+    clock = [1700000500.0]
+
+    hmac_cfg = load_config(
+        environ={
+            "SDN_IDS_SECURITY__AUTH_MODE": "hmac",
+            "SDN_IDS_SECURITY__HMAC_SECRET": secret,
+            "SDN_IDS_SECURITY__TIMESTAMP_SKEW_SEC": "30",
+        }
+    )
+    ryu_calls = []
+    hmac_app = create_app(
+        config=hmac_cfg,
+        model_bundle=_fake_bundle(),
+        ryu_client=RyuRestClient(
+            post_fn=lambda url, json=None, timeout=None: (
+                ryu_calls.append((url, json)) or types.SimpleNamespace(status_code=200)
+            )
+        ),
+        auth_clock_fn=lambda: clock[0],
+    )
+
+    raw_body = json.dumps(_valid_payload()).encode("utf-8")
+    signer = HMACSigner(secret, clock_fn=lambda: clock[0])
+    signed_headers = signer.sign_request("POST", "/detect", raw_body)
+
+    # 1) Valid HMAC with NonMappingHeaders -> 200
+    flask_sec_env.request.headers = NonMappingHeaders(signed_headers)
+    flask_sec_env.request.data = raw_body
+    flask_sec_env.request.method = "POST"
+    flask_sec_env.request.path = "/detect"
+    body, status = hmac_app.routes["/detect"]()
+    assert status == 200
+    assert body == {"status": "success", "prediction": 1}
+    assert len(ryu_calls) == 1
+
+    # 2) Replay same nonce with NonMappingHeaders -> 401
+    flask_sec_env.request.headers = NonMappingHeaders(signed_headers)
+    _, status = hmac_app.routes["/detect"]()
+    assert status == 401
+
+    # 3) Case-insensitive lowercase header names in NonMappingHeaders -> 200
+    signed_headers_2 = signer.sign_request("POST", "/detect", raw_body)
+    lower_headers = [(k.lower(), v) for k, v in signed_headers_2.items()]
+    flask_sec_env.request.headers = NonMappingHeaders(lower_headers)
+    body, status = hmac_app.routes["/detect"]()
+    assert status == 200
+    assert body["prediction"] == 1
+
+    # 4) Wrong signature with NonMappingHeaders -> 401
+    bad_headers = dict(signed_headers_2)
+    bad_headers[HEADER_NONCE] = "cafebabe" * 4
+    bad_headers[HEADER_SIGNATURE] = "0" * 64
+    flask_sec_env.request.headers = NonMappingHeaders(bad_headers)
+    _, status = hmac_app.routes["/detect"]()
+    assert status == 401
+
+    # 5) Empty / invalid / raising headers -> 401 without crashing
+    class BrokenHeaders:
+        def items(self):
+            raise RuntimeError("boom")
+
+    for bad_hdr in (NonMappingHeaders({}), None, "not-headers", BrokenHeaders()):
+        flask_sec_env.request.headers = bad_hdr
+        _, status = hmac_app.routes["/detect"]()
+        assert status == 401
+
+    # 6) mTLS with NonMappingHeaders -> 200 (valid & case-insensitive) and 401 (invalid)
+    mtls_cfg = load_config(environ={"SDN_IDS_SECURITY__AUTH_MODE": "mtls"})
+    mtls_app = create_app(
+        config=mtls_cfg,
+        model_bundle=_fake_bundle(),
+        ryu_client=RyuRestClient(post_fn=lambda *a, **k: types.SimpleNamespace(status_code=200)),
+    )
+    flask_sec_env.request.data = raw_body
+
+    flask_sec_env.request.headers = NonMappingHeaders({"X-Client-Cert-Verify": "SUCCESS"})
+    body, status = mtls_app.routes["/detect"]()
+    assert status == 200
+    assert body["prediction"] == 1
+
+    flask_sec_env.request.headers = NonMappingHeaders([("x-client-cert-verify", "SUCCESS")])
+    body, status = mtls_app.routes["/detect"]()
+    assert status == 200
+    assert body["prediction"] == 1
+
+    flask_sec_env.request.headers = NonMappingHeaders({"X-Client-Cert-Verify": "FAILED"})
+    _, status = mtls_app.routes["/detect"]()
+    assert status == 401

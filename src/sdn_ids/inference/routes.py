@@ -48,6 +48,17 @@ def _extract_headers(flask_request: Any) -> Mapping[str, str]:
     headers = getattr(flask_request, "headers", None)
     if isinstance(headers, Mapping):
         return headers
+    if headers is None or isinstance(headers, (str, bytes, bytearray)):
+        return {}
+    items_fn = getattr(headers, "items", None)
+    if callable(items_fn):
+        try:
+            items = items_fn()
+            if isinstance(items, (str, bytes, bytearray)):
+                return {}
+            return dict(items)
+        except Exception:
+            return {}
     return {}
 
 

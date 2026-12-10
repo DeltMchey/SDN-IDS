@@ -203,3 +203,44 @@ def test_detect_rejects_malformed_or_null_inputs_with_400(ai_env, bad_payload):
     assert status == 400
     assert body["status"] == "error"
     assert ai_env.ryu_calls == []
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url"),
+    [
+        ("http://127.0.0.1:8080", "http://127.0.0.1:8080/stats/flowentry/add"),
+        ("http://127.0.0.1:8080/", "http://127.0.0.1:8080/stats/flowentry/add"),
+        (
+            "http://127.0.0.1:8080/stats/flowentry/add",
+            "http://127.0.0.1:8080/stats/flowentry/add",
+        ),
+        (
+            "http://127.0.0.1:8080/stats/flowentry/add/",
+            "http://127.0.0.1:8080/stats/flowentry/add",
+        ),
+        ("http://ryu-controller:8080", "http://ryu-controller:8080/stats/flowentry/add"),
+    ],
+)
+def test_ryu_rest_client_normalizes_base_and_full_urls(raw_url, expected_url):
+    posted_urls = []
+
+    def fake_post(url, json=None, timeout=None):
+        posted_urls.append(url)
+        return types.SimpleNamespace(status_code=200)
+
+    client = RyuRestClient(rest_api_url=raw_url, post_fn=fake_post)
+    assert client.rest_api_url == expected_url
+
+    ok = client.install_narrow_drop(
+        1,
+        {
+            "eth_type": 0x0800,
+            "ipv4_src": "10.0.0.1",
+            "ipv4_dst": "10.0.0.2",
+            "ip_proto": 1,
+            "icmpv4_type": 8,
+            "icmpv4_code": 0,
+        },
+    )
+    assert ok is True
+    assert posted_urls == [expected_url]

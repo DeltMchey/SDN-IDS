@@ -71,5 +71,6 @@ __all__ = [
     "encode_icmp_cookie",
     "flow_key_from_match",
     "lru_upsert",
+    "time",
     "verified_response_is_active",
 ]

@@ -11,6 +11,16 @@ from sdn_ids.common.constants import DROP_HARD_TIMEOUT_SEC, FLOW_PRIORITY_AI_MIN
 from sdn_ids.controller.icmp_sessions import build_narrow_drop_match
 
 _DEFAULT_LOGGER = logging.getLogger("sdn_ids.inference.ryu_client")
+_RYU_FLOWENTRY_ADD_PATH = "/stats/flowentry/add"
+
+
+def _normalize_ryu_rest_url(rest_api_url: str) -> str:
+    stripped = str(rest_api_url).strip().rstrip("/")
+    if not stripped:
+        return f"http://127.0.0.1:8080{_RYU_FLOWENTRY_ADD_PATH}"
+    if stripped.endswith(_RYU_FLOWENTRY_ADD_PATH):
+        return stripped
+    return f"{stripped}{_RYU_FLOWENTRY_ADD_PATH}"
 
 
 class RyuRestClient:
@@ -25,7 +35,7 @@ class RyuRestClient:
         post_fn: Optional[Callable[..., Any]] = None,
         logger: Optional[logging.Logger] = None,
     ) -> None:
-        self.rest_api_url = rest_api_url
+        self.rest_api_url = _normalize_ryu_rest_url(rest_api_url)
         self.timeout_sec = float(timeout_sec)
         self.drop_priority = int(drop_priority)
         self.drop_hard_timeout_sec = int(drop_hard_timeout_sec)

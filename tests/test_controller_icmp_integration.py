@@ -10,7 +10,6 @@ from sdn_ids.common.config import load_config
 from icmp_sessions import (
     ETH_TYPE_IPV4,
     ICMPSessionTable,
-    IP_PROTO_ICMP,
     build_narrow_drop_match,
     decode_icmp_cookie,
     encode_icmp_cookie,

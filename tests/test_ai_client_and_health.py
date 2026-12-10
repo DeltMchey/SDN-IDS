@@ -199,7 +199,7 @@ def test_inference_routes_healthz_readyz_and_detect(flask_stub_env):
     assert r_status == 503
     assert r_body["status"] == "not_ready"
 
-    d_body, d_status = app_unready.routes["/detect"]()
+    _, d_status = app_unready.routes["/detect"]()
     assert d_status == 503
 
     # 2) With verified ModelBundle -> /readyz=200, /detect=200 + narrow Ryu drop
