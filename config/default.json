@@ -1,0 +1,63 @@
+{
+  "controller": {
+    "ofp_listen_port": 6653,
+    "wsapi_host": "127.0.0.1",
+    "wsapi_port": 8080,
+    "ai_engine_url": "http://127.0.0.1:5000/detect",
+    "ai_request_timeout_sec": 1.0,
+    "ai_queue_max": 256,
+    "ai_max_workers": 4,
+    "ai_cb_fail_threshold": 5,
+    "ai_cb_cooldown_sec": 15.0,
+    "ai_retry_backoff_sec": 0.1,
+    "ai_fail_policy": "fail_open",
+    "stats_poll_interval_sec": 3.0,
+    "stats_min_packet_count": 20,
+    "flow_idle_timeout_sec": 10,
+    "drop_hard_timeout_sec": 60,
+    "scan_window_sec": 10.0,
+    "sweep_dst_ip_threshold": 1,
+    "scan_port_threshold": 30,
+    "max_scan_tracker_entries": 4096,
+    "max_flow_history_entries": 10000,
+    "tier2_slow_duration_sec": 30.0,
+    "tier2_slow_avg_pkt_len": 60.0,
+    "tier2_slow_max_pkts_per_sec": 10.0,
+    "enable_fragment_gating": true,
+    "data_collection_mode": false,
+    "traffic_label": 0,
+    "csv_filepath": "collected_flows.csv"
+  },
+  "inference": {
+    "host": "127.0.0.1",
+    "port": 5000,
+    "model_manifest_path": "artifacts/model/model_manifest.json",
+    "ryu_rest_api": "http://127.0.0.1:8080/stats/flowentry/add",
+    "ryu_request_timeout_sec": 2.0,
+    "drop_priority": 40000,
+    "drop_hard_timeout_sec": 60
+  },
+  "security": {
+    "auth_mode": "hmac",
+    "hmac_secret": "",
+    "signature_header": "X-SDN-IDS-Signature",
+    "timestamp_skew_sec": 30.0,
+    "max_nonces": 10000,
+    "mtls_verify_header": "X-Client-Cert-Verify",
+    "mtls_verify_value": "SUCCESS",
+    "allow_insecure_bind": false,
+    "max_content_length": 16384,
+    "rate_limit_rps": 100.0,
+    "rate_limit_burst": 200
+  },
+  "training": {
+    "random_state": 42,
+    "n_estimators": 200,
+    "learning_rate": 0.05,
+    "output_dir": "artifacts/model"
+  },
+  "logging": {
+    "level": "INFO",
+    "format": "json"
+  }
+}

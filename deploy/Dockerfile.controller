@@ -1,0 +1,22 @@
+FROM python:3.8-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN groupadd --system sdnids && useradd --system --gid sdnids --create-home sdnids
+
+WORKDIR /app
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+COPY config ./config
+
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir ".[controller]" && \
+    chown -R sdnids:sdnids /app
+
+USER sdnids
+
+EXPOSE 6653 8080
+
+ENTRYPOINT ["sdn-ids-controller"]

@@ -1,0 +1,58 @@
+name: E2E Mininet Smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      ping_count:
+        description: "Number of ICMP probes in isolated Mininet smoke"
+        required: false
+        default: "3"
+
+jobs:
+  mininet-e2e:
+    runs-on: [self-hosted, linux, mininet]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install package with controller extras and verify CLI entrypoints
+        run: |
+          python3 -m pip install -e ".[controller]"
+          sdn-ids-controller --help
+          sdn-ids-ai --help
+
+      - name: Start SDN-IDS Ryu controller on OpenFlow 6653
+        env:
+          SDN_IDS_SECURITY__AUTH_MODE: disabled
+        run: |
+          mkdir -p logs
+          sdn-ids-controller --ofp-tcp-listen-port 6653 --wsapi-host 127.0.0.1 --wsapi-port 8080 \
+            > logs/e2e_controller.log 2>&1 &
+          echo $! > logs/e2e_controller.pid
+          sleep 3
+          kill -0 "$(cat logs/e2e_controller.pid)"
+
+      - name: Run isolated Mininet OpenFlow 1.3 smoke test
+        env:
+          PING_COUNT: ${{ inputs.ping_count }}
+        run: |
+          sudo mn --clean
+          sudo python3 -c "
+          import os, subprocess
+          count = int(os.environ.get('PING_COUNT', '3'))
+          if not (1 <= count <= 20):
+              raise SystemExit(f'Invalid ping_count: {count}')
+          "
+          sudo mn --topo single,2 --controller=remote,ip=127.0.0.1,port=6653 \
+            --switch ovsk,protocols=OpenFlow13 --test pingall
+
+      - name: Stop controller and cleanup Mininet/OVS state
+        if: always()
+        run: |
+          if [[ -f logs/e2e_controller.pid ]]; then
+            kill "$(cat logs/e2e_controller.pid)" || true
+            rm -f logs/e2e_controller.pid
+          fi
+          sudo ovs-ofctl -O OpenFlow13 del-flows s1 || true
+          sudo mn --clean || true

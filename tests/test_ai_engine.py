@@ -1,34 +1,33 @@
+"""Unit tests for the safe ``ai_engine`` thin shim and ``sdn_ids.inference`` contract."""
+
+from __future__ import annotations
+
 import importlib
+import json
+from pathlib import Path
 import sys
 import types
 
 import pytest
 
+from sdn_ids.common.config import load_config
+from sdn_ids.common.constants import FEATURE_COLUMNS
+from sdn_ids.common.model_io import ModelBundle
+from sdn_ids.inference.ryu_client import RyuRestClient
 
-EXPECTED_COLUMNS = [
-    "Flow Duration",
-    "Tot Fwd Pkts",
-    "TotLen Fwd Pkts",
-    "Flow Byts/s",
-    "Flow Pkts/s",
-    "Pkt Len Mean",
-]
+
+EXPECTED_COLUMNS = list(FEATURE_COLUMNS)
 
 
 @pytest.fixture
 def ai_env(monkeypatch):
-    def _make_module(name):
-        mod = types.ModuleType(name)
-        monkeypatch.setitem(sys.modules, name, mod)
-        return mod
-
-    flask_mod = _make_module("flask")
-    joblib_mod = _make_module("joblib")
-    requests_mod = _make_module("requests")
+    flask_mod = types.ModuleType("flask")
+    monkeypatch.setitem(sys.modules, "flask", flask_mod)
 
     class FakeFlask:
         def __init__(self, import_name):
             self.import_name = import_name
+            self.config = {}
             self.routes = {}
 
         def route(self, rule, **options):
@@ -37,23 +36,27 @@ def ai_env(monkeypatch):
                 return fn
             return decorator
 
-    request_ns = types.SimpleNamespace(json=None)
-
-    def fake_jsonify(payload):
-        return payload
-
+    request_ns = types.SimpleNamespace(
+        headers={},
+        data=b"",
+        json=None,
+        method="POST",
+        path="/detect",
+        content_length=None,
+    )
     flask_mod.Flask = FakeFlask
     flask_mod.request = request_ns
-    flask_mod.jsonify = fake_jsonify
+    flask_mod.jsonify = lambda payload: payload
 
-    fake_model = types.SimpleNamespace(predict=lambda rows: [1])
-
-    def fake_joblib_load(path):
-        if "expected_columns" in path:
-            return list(EXPECTED_COLUMNS)
-        return fake_model
-
-    joblib_mod.load = fake_joblib_load
+    fake_booster = types.SimpleNamespace(predict=lambda rows: [0.95])
+    fake_bundle = ModelBundle(
+        booster=fake_booster,
+        manifest={"model_format": "lightgbm_text"},
+        feature_columns=FEATURE_COLUMNS,
+        decision_threshold=0.5,
+        model_sha256="c" * 64,
+        manifest_path=Path("artifacts/model/model_manifest.json"),
+    )
 
     ryu_calls = []
 
@@ -61,28 +64,36 @@ def ai_env(monkeypatch):
         ryu_calls.append({"url": url, "json": json, "timeout": timeout})
         return types.SimpleNamespace(status_code=200)
 
-    requests_mod.post = fake_post
+    ryu_client = RyuRestClient(post_fn=fake_post)
 
     monkeypatch.delitem(sys.modules, "ai_engine", raising=False)
     ai_mod = importlib.import_module("ai_engine")
 
+    cfg = load_config(environ={"SDN_IDS_SECURITY__AUTH_MODE": "disabled"})
+    app = ai_mod.create_app(
+        config=cfg,
+        model_bundle=fake_bundle,
+        ryu_client=ryu_client,
+    )
+
     try:
         yield types.SimpleNamespace(
             module=ai_mod,
+            app=app,
             request=request_ns,
-            model=fake_model,
+            booster=fake_booster,
             ryu_calls=ryu_calls,
-            requests=requests_mod,
         )
     finally:
         sys.modules.pop("ai_engine", None)
 
 
-def _call_detect(ai_mod):
-    result = ai_mod.detect_and_intercept()
-    if isinstance(result, tuple):
-        return result[0], result[1]
-    return result, 200
+def _call_detect(ai_env, payload):
+    ai_env.request.json = payload
+    ai_env.request.data = (
+        json.dumps(payload).encode("utf-8") if payload is not None else b""
+    )
+    return ai_env.app.routes["/detect"]()
 
 
 def test_ai_engine_stubs_do_not_leak_outside_fixture():
@@ -91,27 +102,32 @@ def test_ai_engine_stubs_do_not_leak_outside_fixture():
     assert "ai_engine" not in sys.modules
 
 
-def test_detect_posts_narrow_icmp_drop_on_attack_prediction(ai_env):
-    ai_env.model.predict = lambda rows: [1]
-    ai_env.request.json = {
-        "dpid": 1,
-        "features": {col: 100 for col in EXPECTED_COLUMNS},
-        "match": {
-            "eth_type": 0x0800,
-            "ipv4_src": "10.0.0.1",
-            "ipv4_dst": "10.0.0.2",
-            "ip_proto": 1,
-            "icmpv4_type": 8,
-            "icmpv4_code": 0,
-        },
-    }
+def test_ai_engine_shim_enforces_hmac_fail_fast(ai_env):
+    with pytest.raises(ValueError, match="hmac_secret"):
+        ai_env.module.create_app(config=load_config(environ={}))
 
-    body, status = _call_detect(ai_env.module)
+
+def test_detect_posts_narrow_icmp_drop_on_attack_prediction(ai_env):
+    ai_env.booster.predict = lambda rows: [0.95]
+    body, status = _call_detect(
+        ai_env,
+        {
+            "dpid": 1,
+            "features": {col: 100 for col in EXPECTED_COLUMNS},
+            "match": {
+                "eth_type": 0x0800,
+                "ipv4_src": "10.0.0.1",
+                "ipv4_dst": "10.0.0.2",
+                "ip_proto": 1,
+                "icmpv4_type": 8,
+                "icmpv4_code": 0,
+            },
+        },
+    )
     assert status == 200
     assert body == {"status": "success", "prediction": 1}
     assert len(ai_env.ryu_calls) == 1
-    posted = ai_env.ryu_calls[0]["json"]
-    assert posted == {
+    assert ai_env.ryu_calls[0]["json"] == {
         "dpid": 1,
         "table_id": 0,
         "priority": 40000,
@@ -129,39 +145,42 @@ def test_detect_posts_narrow_icmp_drop_on_attack_prediction(ai_env):
 
 
 def test_detect_skips_ryu_rest_when_build_narrow_drop_match_returns_none(ai_env):
-    ai_env.model.predict = lambda rows: [1]
+    ai_env.booster.predict = lambda rows: [0.95]
     for broad_match in (
         {"ipv4_src": "10.0.0.1"},
         {"eth_src": "00:11:22:33:44:55"},
         {"eth_type": 0x0800, "ipv4_src": "10.0.0.1", "ipv4_dst": "10.0.0.2", "ip_proto": 1},
     ):
-        ai_env.request.json = {
-            "dpid": 1,
-            "features": {col: 100 for col in EXPECTED_COLUMNS},
-            "match": broad_match,
-        }
-        body, status = _call_detect(ai_env.module)
+        body, status = _call_detect(
+            ai_env,
+            {
+                "dpid": 1,
+                "features": {col: 100 for col in EXPECTED_COLUMNS},
+                "match": broad_match,
+            },
+        )
         assert status == 200
         assert body == {"status": "success", "prediction": 1}
     assert ai_env.ryu_calls == []
 
 
 def test_detect_benign_prediction_does_not_call_ryu(ai_env):
-    ai_env.model.predict = lambda rows: [0]
-    ai_env.request.json = {
-        "dpid": 1,
-        "features": {col: 1 for col in EXPECTED_COLUMNS},
-        "match": {
-            "eth_type": 0x0800,
-            "ipv4_src": "10.0.0.2",
-            "ipv4_dst": "10.0.0.1",
-            "ip_proto": 1,
-            "icmpv4_type": 0,
-            "icmpv4_code": 0,
+    ai_env.booster.predict = lambda rows: [0.1]
+    body, status = _call_detect(
+        ai_env,
+        {
+            "dpid": 1,
+            "features": {col: 1 for col in EXPECTED_COLUMNS},
+            "match": {
+                "eth_type": 0x0800,
+                "ipv4_src": "10.0.0.2",
+                "ipv4_dst": "10.0.0.1",
+                "ip_proto": 1,
+                "icmpv4_type": 0,
+                "icmpv4_code": 0,
+            },
         },
-    }
-
-    body, status = _call_detect(ai_env.module)
+    )
     assert status == 200
     assert body == {"status": "success", "prediction": 0}
     assert ai_env.ryu_calls == []
@@ -180,16 +199,7 @@ def test_detect_benign_prediction_does_not_call_ryu(ai_env):
     ],
 )
 def test_detect_rejects_malformed_or_null_inputs_with_400(ai_env, bad_payload):
-    ai_env.request.json = bad_payload
-    body, status = _call_detect(ai_env.module)
-    assert status == 400
-    assert body["status"] == "error"
-    assert ai_env.ryu_calls == []
-
-
-def test_detect_handles_flask_get_json_silent_returning_none(ai_env, monkeypatch):
-    monkeypatch.setattr(ai_env.request, "get_json", lambda silent=False: None, raising=False)
-    body, status = _call_detect(ai_env.module)
+    body, status = _call_detect(ai_env, bad_payload)
     assert status == 400
     assert body["status"] == "error"
     assert ai_env.ryu_calls == []

@@ -5,6 +5,8 @@ import types
 
 import pytest
 
+from sdn_ids.common.config import load_config
+
 from icmp_sessions import (
     ETH_TYPE_IPV4,
     ICMPSessionTable,
@@ -365,10 +367,23 @@ def controller_env(monkeypatch):
     monkeypatch.delitem(sys.modules, "ids_ryu_app", raising=False)
     ctrl_mod = importlib.import_module("ids_ryu_app")
 
+    ai_submissions = []
+
     def _make_app(session_table=None):
-        app = ctrl_mod.Decoupled_IDS_App()
+        cfg = load_config(environ={"SDN_IDS_SECURITY__AUTH_MODE": "disabled"})
+        app = ctrl_mod.Decoupled_IDS_App(config=cfg)
         if session_table is not None:
             app.icmp_sessions = session_table
+        orig_enqueue = app._enqueue_ai_detection
+
+        def _recording_enqueue(dpid, features, match, is_frag=False):
+            ok = orig_enqueue(dpid, features, match, is_frag)
+            ai_submissions.append(
+                (lambda *_a: app.ai_client.process_one(), (dpid, features, match, is_frag))
+            )
+            return ok
+
+        app._enqueue_ai_detection = _recording_enqueue
         dp = FakeDatapath(DPID, ofproto_ns, parser_ns)
         app.datapaths[DPID] = dp
         app.mac_to_port[DPID] = {MAC_A: 1, MAC_B: 2}
@@ -494,6 +509,7 @@ def controller_env(monkeypatch):
             send_packet=_send_packet,
             stats_reply=_stats_reply,
             requests=requests_mod,
+            ai_submissions=ai_submissions,
         )
     finally:
         sys.modules.pop("ids_ryu_app", None)
@@ -538,12 +554,8 @@ def test_switch_features_negotiates_frag_nx_match_and_handles_error_gracefully(c
 
 def test_60kb_fragmented_ping_end_to_end_and_blocked_frag_icmp(controller_env, monkeypatch):
     app, dp = controller_env.make_app()
-    spawned = []
-    monkeypatch.setattr(
-        controller_env.module.hub,
-        "spawn",
-        lambda fn, *args: spawned.append((fn, args)),
-    )
+    spawned = controller_env.ai_submissions
+    spawned.clear()
 
     # 1) Attacker A -> Victim B: 60KB fragmented Echo Request (Frag 1 + Frag 2)
     frag1_req_ip = controller_env.IPv4(
@@ -693,12 +705,8 @@ def test_60kb_fragmented_ping_end_to_end_and_blocked_frag_icmp(controller_env, m
 def test_unfragmented_to_fragmented_ping_to_60kb_via_ovs_routing(controller_env, monkeypatch):
     """Normal ping within 10s followed by ping -s 60000 transitions cleanly via OFPR_ACTION."""
     app, dp = controller_env.make_app()
-    spawned = []
-    monkeypatch.setattr(
-        controller_env.module.hub,
-        "spawn",
-        lambda fn, *args: spawned.append((fn, args)),
-    )
+    spawned = controller_env.ai_submissions
+    spawned.clear()
 
     # Step 1: Normal unfragmented ping (A -> B request, B -> A reply)
     assert (
@@ -819,12 +827,8 @@ def test_fragmented_to_unfragmented_tap_stripping_and_mixed_type_split(
     monkeypatch.setattr("icmp_sessions.time.monotonic", lambda: clock[0])
 
     app, dp = controller_env.make_app()
-    spawned = []
-    monkeypatch.setattr(
-        controller_env.module.hub,
-        "spawn",
-        lambda fn, *args: spawned.append((fn, args)),
-    )
+    spawned = controller_env.ai_submissions
+    spawned.clear()
 
     # Part 1: Fragmented forged reply -> 4 unfragmented replies hit wildcard frag flow via OFPR_ACTION
     # -> after reorder window (>20ms) settles all 5 violations, OFPFC_MODIFY_STRICT targets wildcard
@@ -883,11 +887,6 @@ def test_fragmented_to_unfragmented_tap_stripping_and_mixed_type_split(
 
     # Part 2: Fragmented verified type=0 flow followed by unfragmented type=8 splits cleanly.
     app2, dp2 = controller_env.make_app()
-    monkeypatch.setattr(
-        controller_env.module.hub,
-        "spawn",
-        lambda fn, *args: spawned.append((fn, args)),
-    )
     spawned.clear()
     controller_env.send_packet(
         app2,
@@ -955,12 +954,8 @@ def test_unfragmented_excess_reply_ofpr_action_nonrenewal_and_tap_stripping(
     monkeypatch.setattr("icmp_sessions.time.monotonic", lambda: clock[0])
 
     app, dp = controller_env.make_app(ICMPSessionTable(verified_flow_ttl=15.0))
-    spawned = []
-    monkeypatch.setattr(
-        controller_env.module.hub,
-        "spawn",
-        lambda fn, *args: spawned.append((fn, args)),
-    )
+    spawned = controller_env.ai_submissions
+    spawned.clear()
 
     # A -> B request, B -> A legitimate reply (VERIFIED_RESPONSE)
     req_ip = controller_env.IPv4(src=ATTACKER, dst=VICTIM, proto=1)
@@ -1152,12 +1147,8 @@ def test_echo_request_backlog_128_strips_controller_tap(controller_env):
 
 def test_role_reversal_and_tcp_flood_are_never_exempt(controller_env, monkeypatch):
     app, dp = controller_env.make_app()
-    spawned = []
-    monkeypatch.setattr(
-        controller_env.module.hub,
-        "spawn",
-        lambda fn, *args: spawned.append((fn, args)),
-    )
+    spawned = controller_env.ai_submissions
+    spawned.clear()
 
     controller_env.send_packet(
         app,
@@ -1249,12 +1240,8 @@ def test_2050_random_dst_ips_and_malformed_echo_keep_metadata_and_drop_valid(
     controller_env, monkeypatch
 ):
     app, dp = controller_env.make_app()
-    spawned = []
-    monkeypatch.setattr(
-        controller_env.module.hub,
-        "spawn",
-        lambda fn, *args: spawned.append((fn, args)),
-    )
+    spawned = controller_env.ai_submissions
+    spawned.clear()
 
     controller_env.send_packet(
         app,
@@ -1375,12 +1362,8 @@ def test_type3_and_type11_use_priority_15_and_are_not_blocked_by_echo_drop(
     controller_env, monkeypatch
 ):
     app, dp = controller_env.make_app()
-    spawned = []
-    monkeypatch.setattr(
-        controller_env.module.hub,
-        "spawn",
-        lambda fn, *args: spawned.append((fn, args)),
-    )
+    spawned = controller_env.ai_submissions
+    spawned.clear()
 
     for icmp_type, icmp_code in ((3, 1), (11, 0)):
         controller_env.send_packet(
@@ -1497,12 +1480,8 @@ def test_tier2_slow_icmp_narrow_drop_frag_block_cookie_failclosed_and_flow_remov
     controller_env, monkeypatch
 ):
     app, dp = controller_env.make_app()
-    spawned = []
-    monkeypatch.setattr(
-        controller_env.module.hub,
-        "spawn",
-        lambda fn, *args: spawned.append((fn, args)),
-    )
+    spawned = controller_env.ai_submissions
+    spawned.clear()
 
     # 1) Unfragmented -> Frag 1 installs fragmented priority=10 flow and removes exact (8,0) rule.
     controller_env.send_packet(
@@ -1667,12 +1646,8 @@ def test_non_mapping_ofpmatch_stats_reply_exempts_verified_reply_flows(
     assert not isinstance(controller_env.parser.OFPMatch(), Mapping)
 
     app, dp = controller_env.make_app()
-    spawned = []
-    monkeypatch.setattr(
-        controller_env.module.hub,
-        "spawn",
-        lambda fn, *args: spawned.append((fn, args)),
-    )
+    spawned = controller_env.ai_submissions
+    spawned.clear()
 
     # 1) Unfragmented ping: request + verified reply -> exact (0, 0) reply flow
     controller_env.send_packet(
@@ -1924,12 +1899,8 @@ def test_ovs_reordered_hping3_role_reversal_zero_false_positive_and_zero_backlog
     monkeypatch.setattr("icmp_sessions.time.monotonic", lambda: clock[0])
 
     app, dp = controller_env.make_app()
-    spawned = []
-    monkeypatch.setattr(
-        controller_env.module.hub,
-        "spawn",
-        lambda fn, *args: spawned.append((fn, args)),
-    )
+    spawned = controller_env.ai_submissions
+    spawned.clear()
 
     # Role reversal setup: Victim B also sends Echo Requests (B -> A type=8) concurrently.
     controller_env.send_packet(
@@ -2048,12 +2019,8 @@ def test_forged_replies_silent_burst_wrong_id_seq_and_excess_reply_strip_tap_and
 
     # (a) 5 forged replies with NO request, then complete silence -> _monitor settles & strips tap!
     app, dp = controller_env.make_app()
-    spawned = []
-    monkeypatch.setattr(
-        controller_env.module.hub,
-        "spawn",
-        lambda fn, *args: spawned.append((fn, args)),
-    )
+    spawned = controller_env.ai_submissions
+    spawned.clear()
 
     rep_ip = controller_env.IPv4(src=VICTIM, dst=ATTACKER, proto=1)
     for seq in range(1, 6):

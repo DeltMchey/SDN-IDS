@@ -1,0 +1,85 @@
+"""Ryu northbound REST client for installing validated narrow drop rules."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Callable, Dict, Mapping, Optional
+
+import requests
+
+from sdn_ids.common.constants import DROP_HARD_TIMEOUT_SEC, FLOW_PRIORITY_AI_MIN
+from sdn_ids.controller.icmp_sessions import build_narrow_drop_match
+
+_DEFAULT_LOGGER = logging.getLogger("sdn_ids.inference.ryu_client")
+
+
+class RyuRestClient:
+    """Posts validated directional narrow-match drop rules to Ryu's ofctl_rest API."""
+
+    def __init__(
+        self,
+        rest_api_url: str = "http://127.0.0.1:8080/stats/flowentry/add",
+        timeout_sec: float = 2.0,
+        drop_priority: int = FLOW_PRIORITY_AI_MIN,
+        drop_hard_timeout_sec: int = DROP_HARD_TIMEOUT_SEC,
+        post_fn: Optional[Callable[..., Any]] = None,
+        logger: Optional[logging.Logger] = None,
+    ) -> None:
+        self.rest_api_url = rest_api_url
+        self.timeout_sec = float(timeout_sec)
+        self.drop_priority = int(drop_priority)
+        self.drop_hard_timeout_sec = int(drop_hard_timeout_sec)
+        self._post_fn = post_fn
+        self._logger = _DEFAULT_LOGGER if logger is None else logger
+
+    def install_narrow_drop(
+        self, dpid: Any, match_info: Mapping[str, Any]
+    ) -> bool:
+        """Validate ``match_info`` via ``build_narrow_drop_match`` and POST a drop rule."""
+        attacker_ip = match_info.get("ipv4_src")
+        attacker_mac = match_info.get("eth_src", "unknown")
+        attacker_id = attacker_ip if attacker_ip else f"MAC {attacker_mac}"
+
+        block_match = build_narrow_drop_match(match_info)
+        if block_match is None:
+            self._logger.warning(
+                "Skipping Ryu drop rule for %s: invalid or overly broad match",
+                attacker_id,
+                extra={"event": "ryu_drop_skipped", "dpid": dpid, "attacker": attacker_id},
+            )
+            return False
+
+        block_rule: Dict[str, Any] = {
+            "dpid": dpid,
+            "table_id": 0,
+            "priority": self.drop_priority,
+            "hard_timeout": self.drop_hard_timeout_sec,
+            "match": block_match,
+            "actions": [],
+        }
+
+        post = requests.post if self._post_fn is None else self._post_fn
+        try:
+            res = post(self.rest_api_url, json=block_rule, timeout=self.timeout_sec)
+            if getattr(res, "status_code", 0) == 200:
+                self._logger.info(
+                    "Installed narrow drop rule for %s on dpid=%s",
+                    attacker_id,
+                    dpid,
+                    extra={"event": "ryu_drop_installed", "dpid": dpid, "attacker": attacker_id},
+                )
+                return True
+            self._logger.warning(
+                "Ryu REST returned HTTP %s for %s",
+                getattr(res, "status_code", "unknown"),
+                attacker_id,
+                extra={"event": "ryu_drop_failed", "dpid": dpid, "attacker": attacker_id},
+            )
+            return False
+        except Exception as exc:
+            self._logger.error(
+                "Failed to call Ryu REST API: %s",
+                exc,
+                extra={"event": "ryu_rest_error", "dpid": dpid},
+            )
+            return False

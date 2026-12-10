@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sdn-ids"
+version = "0.2.0"
+description = "Decoupled SDN L4 Intrusion Detection and Multi-Layer Defense System"
+readme = "README.md"
+requires-python = ">=3.8,<3.14"
+license = {text = "Apache-2.0"}
+dependencies = [
+    "Flask>=2.3,<4.0",
+    "requests>=2.22,<3.0",
+    "lightgbm>=4.0,<5.0",
+    "numpy>=1.24,<2.0",
+]
+
+[project.optional-dependencies]
+controller = [
+    "ryu==4.34",
+    "eventlet==0.30.2",
+]
+training = [
+    "pandas>=2.0,<3.0",
+    "scikit-learn>=1.3,<2.0",
+    "imbalanced-learn>=0.11,<1.0",
+]
+tools = [
+    "matplotlib>=3.7",
+    "seaborn>=0.13",
+    "scapy>=2.4.3",
+]
+dev = [
+    "pytest>=7.0",
+    "ruff>=0.4",
+    "pip-audit>=2.7",
+]
+
+[project.scripts]
+sdn-ids-controller = "sdn_ids.controller.cli:main"
+sdn-ids-ai = "sdn_ids.inference.app:main"
+sdn-ids-train = "sdn_ids.training.cli:main"
+sdn-ids-eval = "sdn_ids.tools.evaluate_plots:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["sdn_ids*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

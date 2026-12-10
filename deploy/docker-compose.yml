@@ -1,0 +1,56 @@
+# Optional containerized control + inference deployment.
+# NOTE: Mininet and Open vSwitch (OVS) require Linux kernel namespaces/datapaths and
+# must run on the Linux host or VM, connecting to the controller on TCP 6653:
+#   sudo mn --topo single,3 --mac --switch ovsk,protocols=OpenFlow13 \
+#     --controller remote,ip=127.0.0.1,port=6653
+
+services:
+  inference:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.inference
+    environment:
+      SDN_IDS_CONFIG: /app/config/default.json
+      SDN_IDS_AI_HOST: 0.0.0.0
+      SDN_IDS_AI_PORT: "5000"
+      SDN_IDS_MODEL_MANIFEST: /app/artifacts/model/model_manifest.json
+      SDN_IDS_RYU_REST_URL: http://controller:8080/stats/flowentry/add
+      SDN_IDS_AUTH_MODE: ${SDN_IDS_AUTH_MODE:-hmac}
+      SDN_IDS_HMAC_SECRET: ${SDN_IDS_HMAC_SECRET:?SDN_IDS_HMAC_SECRET must be set}
+      SDN_IDS_LOG_LEVEL: ${SDN_IDS_LOG_LEVEL:-INFO}
+      SDN_IDS_LOG_FORMAT: ${SDN_IDS_LOG_FORMAT:-json}
+    volumes:
+      - ../config:/app/config:ro
+      - ../artifacts/model:/app/artifacts/model:ro
+    ports:
+      - "127.0.0.1:5000:5000"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/readyz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  controller:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.controller
+    depends_on:
+      inference:
+        condition: service_healthy
+    environment:
+      SDN_IDS_CONFIG: /app/config/default.json
+      SDN_IDS_AI_URL: http://inference:5000/detect
+      SDN_IDS_WSAPI_HOST: 0.0.0.0
+      SDN_IDS_WSAPI_PORT: "8080"
+      SDN_IDS_AUTH_MODE: ${SDN_IDS_AUTH_MODE:-hmac}
+      SDN_IDS_HMAC_SECRET: ${SDN_IDS_HMAC_SECRET:?SDN_IDS_HMAC_SECRET must be set}
+      SDN_IDS_LOG_LEVEL: ${SDN_IDS_LOG_LEVEL:-INFO}
+      SDN_IDS_LOG_FORMAT: ${SDN_IDS_LOG_FORMAT:-json}
+    volumes:
+      - ../config:/app/config:ro
+    ports:
+      - "127.0.0.1:6653:6653"
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
