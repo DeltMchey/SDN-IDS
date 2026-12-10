@@ -73,4 +73,7 @@ jobs:
           "
 
       - name: Dependency vulnerability audit (pip-audit)
+        # Python 3.8 is EOL and upstream security fixes for transitive wheels require Python 3.9+.
+        # Keep strict blocking audit on Python 3.12 while retaining advisory visibility on Python 3.8.
+        continue-on-error: ${{ matrix.python-version == '3.8' }}
         run: pip-audit
