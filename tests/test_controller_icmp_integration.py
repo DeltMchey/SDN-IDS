@@ -2050,12 +2050,15 @@ def test_forged_replies_silent_burst_wrong_id_seq_and_excess_reply_strip_tap_and
 
     # Advance > 20 ms while attacker stays silent, simulate one _monitor tick.
     clock[0] += 0.025
-    monkeypatch.setattr(
-        controller_env.module.hub,
-        "sleep",
-        lambda _sec: (_ for _ in ()).throw(StopIteration()),
-    )
-    with pytest.raises(StopIteration):
+
+    class _StopMonitor(Exception):
+        pass
+
+    def _stop_sleep(_sec):
+        raise _StopMonitor()
+
+    monkeypatch.setattr(controller_env.module.hub, "sleep", _stop_sleep)
+    with pytest.raises(_StopMonitor):
         app._monitor()
 
     assert not _has_controller_tap(rep_flow.actions, controller_env.ofproto)
