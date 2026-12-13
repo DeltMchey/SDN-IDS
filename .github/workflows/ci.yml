@@ -26,10 +26,14 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install package with dev, training, and tools extras
+      - name: Install package with wsgi, dev, training, tools (and controller on Python 3.10+)
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,training,tools]"
+          if [ "${{ matrix.python-version }}" != "3.8" ]; then
+            pip install -e ".[controller,wsgi,dev,training,tools]"
+          else
+            pip install -e ".[wsgi,dev,training,tools]"
+          fi
 
       - name: Python 3.8 AST and bytecode compilation check
         run: |

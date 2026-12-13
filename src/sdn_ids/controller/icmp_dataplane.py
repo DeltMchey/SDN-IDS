@@ -389,12 +389,18 @@ class ICMPDataPlaneManager:
                 lru_upsert(self.tap_stripped_flows, flow_id, True, MAX_TAP_VIOLATIONS)
 
         send_flow_rem = getattr(ofproto, "OFPFF_SEND_FLOW_REM", 1)
+        get_ipv4_idle = getattr(self._app, "_get_ipv4_idle_timeout", None)
+        effective_idle = (
+            get_ipv4_idle(datapath.id)
+            if callable(get_ipv4_idle)
+            else self.flow_idle_timeout_sec
+        )
         self._app.add_flow(
             datapath,
             priority,
             flow_match,
             flow_actions,
-            idle_timeout=self.flow_idle_timeout_sec,
+            idle_timeout=effective_idle,
             cookie=cookie,
             flags=send_flow_rem,
         )

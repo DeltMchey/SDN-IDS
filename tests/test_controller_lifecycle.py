@@ -16,7 +16,7 @@ import types
 import pytest
 
 from sdn_ids.common.config import load_config
-from sdn_ids.controller.cli import build_ryu_manager_command
+from sdn_ids.controller.cli import build_controller_command, build_ryu_manager_command
 from sdn_ids.controller.flow_stats import FlowFeatureExtractor
 from sdn_ids.controller.heuristics import HeuristicDefense
 from sdn_ids.controller.icmp_sessions import EchoPacket, ICMPSessionTable
@@ -212,6 +212,7 @@ def test_dead_dispatcher_cleans_all_state_for_disconnected_dpid(monkeypatch):
     requests_mod.exceptions = types.SimpleNamespace(RequestException=Exception)
     requests_mod.post = lambda *a, **k: None
 
+    monkeypatch.delitem(sys.modules, "sdn_ids.controller._of_backend", raising=False)
     monkeypatch.delitem(sys.modules, "sdn_ids.controller.app", raising=False)
     app_mod = importlib.import_module("sdn_ids.controller.app")
 
@@ -269,27 +270,130 @@ def test_dead_dispatcher_cleans_all_state_for_disconnected_dpid(monkeypatch):
         assert all(k[0] == 2 for k in app.icmp_sessions._sessions)
     finally:
         sys.modules.pop("sdn_ids.controller.app", None)
+        sys.modules.pop("sdn_ids.controller._of_backend", None)
 
 
-def test_cli_builds_ryu_manager_command():
+def test_dead_dispatcher_with_none_dpid_is_noop_and_preserves_state(monkeypatch):
+    def _make_module(name):
+        mod = types.ModuleType(name)
+        monkeypatch.setitem(sys.modules, name, mod)
+        return mod
+
+    ryu = _make_module("ryu")
+    base = _make_module("ryu.base")
+    controller = _make_module("ryu.controller")
+    handler = _make_module("ryu.controller.handler")
+    ofproto_mod = _make_module("ryu.ofproto")
+    lib = _make_module("ryu.lib")
+    packet_mod = _make_module("ryu.lib.packet")
+    ethernet_mod = _make_module("ryu.lib.packet.ethernet")
+    ether_types_mod = _make_module("ryu.lib.packet.ether_types")
+    ipv4_mod = _make_module("ryu.lib.packet.ipv4")
+    tcp_mod = _make_module("ryu.lib.packet.tcp")
+    udp_mod = _make_module("ryu.lib.packet.udp")
+    icmp_mod = _make_module("ryu.lib.packet.icmp")
+    requests_mod = _make_module("requests")
+
+    class RyuApp:
+        def __init__(self, *args, **kwargs):
+            self.logger = types.SimpleNamespace(
+                info=lambda *a, **k: None,
+                warning=lambda *a, **k: None,
+                error=lambda *a, **k: None,
+            )
+
+    class Event:
+        pass
+
+    base.app_manager = types.SimpleNamespace(RyuApp=RyuApp)
+    controller.ofp_event = types.SimpleNamespace(
+        EventOFPSwitchFeatures=Event,
+        EventOFPPacketIn=Event,
+        EventOFPStateChange=Event,
+        EventOFPFlowStatsReply=Event,
+        EventOFPErrorMsg=Event,
+        EventOFPFlowRemoved=Event,
+    )
+    handler.MAIN_DISPATCHER = "main"
+    handler.DEAD_DISPATCHER = "dead"
+    handler.CONFIG_DISPATCHER = "config"
+    handler.set_ev_cls = lambda *a: (lambda fn: fn)
+    ofproto_mod.ofproto_v1_3 = types.SimpleNamespace(OFP_VERSION=4)
+    lib.hub = types.SimpleNamespace(spawn=lambda *a, **k: None, sleep=lambda *a, **k: None)
+    packet_mod.packet = types.SimpleNamespace(Packet=object)
+    packet_mod.ethernet = ethernet_mod
+    packet_mod.ether_types = ether_types_mod
+    packet_mod.ipv4 = ipv4_mod
+    packet_mod.tcp = tcp_mod
+    packet_mod.udp = udp_mod
+    packet_mod.icmp = icmp_mod
+    icmp_mod.echo = type("EchoProto", (), {})
+    ryu.base = base
+    ryu.controller = controller
+    ryu.ofproto = ofproto_mod
+    ryu.lib = lib
+    requests_mod.exceptions = types.SimpleNamespace(RequestException=Exception)
+    requests_mod.post = lambda *a, **k: None
+
+    monkeypatch.delitem(sys.modules, "sdn_ids.controller._of_backend", raising=False)
+    monkeypatch.delitem(sys.modules, "sdn_ids.controller.app", raising=False)
+    app_mod = importlib.import_module("sdn_ids.controller.app")
+
+    try:
+        cfg = load_config(environ={"SDN_IDS_SECURITY__AUTH_MODE": "disabled"})
+        app = app_mod.Decoupled_IDS_App(config=cfg)
+        dp1 = types.SimpleNamespace(id=1)
+
+        app._state_change_handler(types.SimpleNamespace(datapath=dp1, state="main"))
+        app.mac_to_port[1] = {"00:00:00:00:00:01": 1}
+        app.flow_extractor.extract(1, {"ipv4_src": "10.0.0.1"}, 100, 10, 1, 0)
+        app.meter_manager.on_meter_features_reply(1, types.SimpleNamespace(max_meter=16))
+
+        # Pre-handshake disconnect with datapath.id = None must not raise TypeError or mutate state
+        dp_none = types.SimpleNamespace(id=None)
+        app._state_change_handler(types.SimpleNamespace(datapath=dp_none, state="dead"))
+
+        assert set(app.datapaths.keys()) == {1}
+        assert app.mac_to_port[1] == {"00:00:00:00:00:01": 1}
+        assert len(app.flow_history) == 1
+        assert app.meter_manager.switch_meter_capability[1] == "supported"
+    finally:
+        sys.modules.pop("sdn_ids.controller.app", None)
+        sys.modules.pop("sdn_ids.controller._of_backend", None)
+
+
+def test_cli_builds_controller_command_without_ofctl_rest_or_wsapi(monkeypatch):
     cfg = load_config(environ={})
-    cmd = build_ryu_manager_command(
+
+    monkeypatch.setenv("SDN_IDS_OF_BACKEND", "os_ken")
+    cmd_osken = build_controller_command(
         config=cfg,
         ofp_port=6654,
-        wsapi_host="127.0.0.1",
-        wsapi_port=8081,
+        extra_args=["--verbose"],
+        manager_bin="os-ken-manager",
+    )
+    assert cmd_osken == [
+        "os-ken-manager",
+        "--ofp-tcp-listen-port",
+        "6654",
+        "--verbose",
+        "sdn_ids.controller.app",
+    ]
+    assert "ryu.app.ofctl_rest" not in cmd_osken
+    assert "--wsapi-host" not in cmd_osken
+    assert "--wsapi-port" not in cmd_osken
+
+    monkeypatch.setenv("SDN_IDS_OF_BACKEND", "ryu")
+    cmd_ryu = build_ryu_manager_command(
+        config=cfg,
+        ofp_port=6654,
         extra_args=["--verbose"],
         ryu_manager_bin="ryu-manager",
     )
-    assert cmd == [
+    assert cmd_ryu == [
         "ryu-manager",
         "--ofp-tcp-listen-port",
         "6654",
-        "--wsapi-host",
-        "127.0.0.1",
-        "--wsapi-port",
-        "8081",
         "--verbose",
-        "ryu.app.ofctl_rest",
         "sdn_ids.controller.app",
     ]

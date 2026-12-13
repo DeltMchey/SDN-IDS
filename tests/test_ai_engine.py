@@ -73,16 +73,19 @@ def ai_env(monkeypatch):
     app = ai_mod.create_app(
         config=cfg,
         model_bundle=fake_bundle,
-        ryu_client=ryu_client,
     )
+    assert app.sdn_ids_state["ryu_client"] is None
 
     try:
         yield types.SimpleNamespace(
             module=ai_mod,
             app=app,
+            cfg=cfg,
+            bundle=fake_bundle,
             request=request_ns,
             booster=fake_booster,
             ryu_calls=ryu_calls,
+            legacy_ryu_client=ryu_client,
         )
     finally:
         sys.modules.pop("ai_engine", None)
@@ -107,44 +110,64 @@ def test_ai_engine_shim_enforces_hmac_fail_fast(ai_env):
         ai_env.module.create_app(config=load_config(environ={}))
 
 
-def test_detect_posts_narrow_icmp_drop_on_attack_prediction(ai_env):
+def test_detect_v2_returns_malicious_suspect_and_benign_without_calling_ryu_rest(ai_env):
+    icmp_match = {
+        "eth_type": 0x0800,
+        "ipv4_src": "10.0.0.1",
+        "ipv4_dst": "10.0.0.2",
+        "ip_proto": 1,
+        "icmpv4_type": 8,
+        "icmpv4_code": 0,
+    }
+
+    # 1) prob >= threshold_block (0.85) -> malicious / drop / narrow_match, zero :8080 calls
     ai_env.booster.predict = lambda rows: [0.95]
     body, status = _call_detect(
         ai_env,
         {
             "dpid": 1,
             "features": {col: 100 for col in EXPECTED_COLUMNS},
-            "match": {
-                "eth_type": 0x0800,
-                "ipv4_src": "10.0.0.1",
-                "ipv4_dst": "10.0.0.2",
-                "ip_proto": 1,
-                "icmpv4_type": 8,
-                "icmpv4_code": 0,
-            },
+            "match": icmp_match,
         },
     )
     assert status == 200
-    assert body == {"status": "success", "prediction": 1}
-    assert len(ai_env.ryu_calls) == 1
-    assert ai_env.ryu_calls[0]["json"] == {
-        "dpid": 1,
-        "table_id": 0,
-        "priority": 40000,
-        "hard_timeout": 60,
-        "match": {
-            "eth_type": 0x0800,
-            "ipv4_src": "10.0.0.1",
-            "ipv4_dst": "10.0.0.2",
-            "ip_proto": 1,
-            "icmpv4_type": 8,
-            "icmpv4_code": 0,
-        },
-        "actions": [],
+    assert body == {
+        "status": "success",
+        "schema_version": "2.0",
+        "prediction": 1,
+        "probability": pytest.approx(0.95),
+        "decision_band": "malicious",
+        "recommended_action": "drop",
+        "narrow_match": icmp_match,
+        "drift_alert": False,
     }
+    assert ai_env.ryu_calls == []
+
+    # 2) threshold_suspect (0.50) <= prob < threshold_block (0.85) -> suspect / rate_limit
+    ai_env.booster.predict = lambda rows: [0.65]
+    body_sus, status_sus = _call_detect(
+        ai_env,
+        {
+            "dpid": 1,
+            "features": {col: 50 for col in EXPECTED_COLUMNS},
+            "match": icmp_match,
+        },
+    )
+    assert status_sus == 200
+    assert body_sus == {
+        "status": "success",
+        "schema_version": "2.0",
+        "prediction": 1,
+        "probability": pytest.approx(0.65),
+        "decision_band": "suspect",
+        "recommended_action": "rate_limit",
+        "narrow_match": icmp_match,
+        "drift_alert": False,
+    }
+    assert ai_env.ryu_calls == []
 
 
-def test_detect_skips_ryu_rest_when_build_narrow_drop_match_returns_none(ai_env):
+def test_detect_v2_downgrades_to_allow_when_narrow_match_rejected(ai_env):
     ai_env.booster.predict = lambda rows: [0.95]
     for broad_match in (
         {"ipv4_src": "10.0.0.1"},
@@ -160,11 +183,48 @@ def test_detect_skips_ryu_rest_when_build_narrow_drop_match_returns_none(ai_env)
             },
         )
         assert status == 200
-        assert body == {"status": "success", "prediction": 1}
+        assert body == {
+            "status": "success",
+            "schema_version": "2.0",
+            "prediction": 1,
+            "probability": pytest.approx(0.95),
+            "decision_band": "malicious",
+            "recommended_action": "allow",
+            "narrow_match": None,
+            "drift_alert": False,
+        }
     assert ai_env.ryu_calls == []
 
 
-def test_detect_benign_prediction_does_not_call_ryu(ai_env):
+def test_detect_explicit_deprecated_ryu_client_compat(ai_env):
+    legacy_app = ai_env.module.create_app(
+        config=ai_env.cfg,
+        model_bundle=ai_env.bundle,
+        ryu_client=ai_env.legacy_ryu_client,
+    )
+    ai_env.booster.predict = lambda rows: [0.95]
+    payload = {
+        "dpid": 1,
+        "features": {col: 100 for col in EXPECTED_COLUMNS},
+        "match": {
+            "eth_type": 0x0800,
+            "ipv4_src": "10.0.0.1",
+            "ipv4_dst": "10.0.0.2",
+            "ip_proto": 1,
+            "icmpv4_type": 8,
+            "icmpv4_code": 0,
+        },
+    }
+    ai_env.request.json = payload
+    ai_env.request.data = json.dumps(payload).encode("utf-8")
+    body, status = legacy_app.routes["/detect"]()
+    assert status == 200
+    assert body["recommended_action"] == "drop"
+    assert len(ai_env.ryu_calls) == 1
+    assert ai_env.ryu_calls[0]["json"]["priority"] == 40000
+
+
+def test_detect_benign_prediction_returns_v2_allow(ai_env):
     ai_env.booster.predict = lambda rows: [0.1]
     body, status = _call_detect(
         ai_env,
@@ -182,7 +242,16 @@ def test_detect_benign_prediction_does_not_call_ryu(ai_env):
         },
     )
     assert status == 200
-    assert body == {"status": "success", "prediction": 0}
+    assert body == {
+        "status": "success",
+        "schema_version": "2.0",
+        "prediction": 0,
+        "probability": pytest.approx(0.1),
+        "decision_band": "benign",
+        "recommended_action": "allow",
+        "narrow_match": None,
+        "drift_alert": False,
+    }
     assert ai_env.ryu_calls == []
 
 

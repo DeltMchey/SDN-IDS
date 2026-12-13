@@ -445,6 +445,8 @@ class ICMPSessionTable:
         self._untyped_revoked: OrderedDict = OrderedDict()
         self._pending_replies: OrderedDict = OrderedDict()
         self._confirmed_violations: OrderedDict = OrderedDict()
+        self.reorder_absorbed_verified_count: int = 0
+        self.reorder_confirmed_violation_count: int = 0
 
     @property
     def session_count(self) -> int:
@@ -583,6 +585,7 @@ class ICMPSessionTable:
             pending = self._pending_replies.pop(key)
             direction = pending.responder_direction
             expired_counts[direction] = expired_counts.get(direction, 0) + 1
+            self.reorder_confirmed_violation_count += 1
             self._record_confirmed_pending_violation(pending, now)
         return expired_counts
 
@@ -645,6 +648,7 @@ class ICMPSessionTable:
                 )
                 self._sessions[key] = session
             if not pending.duplicate_seen:
+                self.reorder_absorbed_verified_count += 1
                 verified_key = _verified_reply_flow_key(
                     echo.dpid, echo.ipv4_dst, echo.ipv4_src
                 )
@@ -743,6 +747,7 @@ class ICMPSessionTable:
         existing_pending = self._pending_replies.get(key)
         if existing_pending is not None:
             existing_pending.duplicate_seen = True
+            self.reorder_confirmed_violation_count += 1
             self.revoke_direction(
                 echo.dpid,
                 echo.ipv4_src,

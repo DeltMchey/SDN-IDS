@@ -53,7 +53,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     df = load_insdn_dataset(args.data_dir)
-    result = train_and_evaluate(df, config=cfg.training)
+    result = train_and_evaluate(
+        df,
+        config=cfg.training,
+        decision_threshold=cfg.inference.threshold_suspect,
+        threshold_suspect=cfg.inference.threshold_suspect,
+        threshold_block=cfg.inference.threshold_block,
+    )
     out_dir = args.output_dir if args.output_dir is not None else cfg.training.output_dir
     model_path, manifest_path = export_model_artifacts(result, out_dir)
     logger.info(

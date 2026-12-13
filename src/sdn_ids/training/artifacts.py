@@ -34,16 +34,27 @@ def export_model_artifacts(
     model_path = out_path / model_filename
     manifest_path = out_path / manifest_filename
 
-    result.classifier.booster_.save_model(str(model_path))
+    raw_best_iter = getattr(result.classifier, "best_iteration_", None)
+    num_iteration = (
+        int(raw_best_iter)
+        if raw_best_iter is not None and int(raw_best_iter) > 0
+        else None
+    )
+    result.classifier.booster_.save_model(str(model_path), num_iteration=num_iteration)
     model_sha256 = compute_file_sha256(model_path)
 
     manifest: Dict[str, Any] = {
+        "schema_version": "2.0",
         "model_format": REQUIRED_MODEL_FORMAT,
         "model_file": model_filename,
         "model_sha256": model_sha256,
         "feature_columns": list(FEATURE_COLUMNS),
         "decision_threshold": float(result.decision_threshold),
+        "threshold_suspect": float(result.threshold_suspect),
+        "threshold_block": float(result.threshold_block),
         "preprocessing": {
+            "feature_schema": "13_dim_insdn_biflow",
+            "unidirectional_canonicalization": "swap_fwd_bwd_when_fwd_pkts_eq_0_and_bwd_pkts_gt_0",
             "inf_policy": "replace_with_nan_and_dropna",
             "label_binarization": "normal_or_0_or_benign_to_0_else_1",
             "split_ratio": {"train": 0.70, "val": 0.15, "test": 0.15},
@@ -54,6 +65,7 @@ def export_model_artifacts(
         "dataset": dict(result.dataset_summary),
         "metrics_val": {"roc_auc": float(result.val_roc_auc)},
         "metrics_test": dict(result.metrics_test),
+        "drift_baseline": result.drift_baseline,
         "created_at": datetime.now(tz=timezone.utc).isoformat(),
         "lightgbm_version": getattr(lgb, "__version__", "unknown"),
         "sdn_ids_version": __version__,

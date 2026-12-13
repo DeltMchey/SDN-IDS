@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Launch sdn-ids-ai and Ryu controller (ofctl_rest + sdn_ids.controller.app) locally.
+# Launch sdn-ids-ai and OpenFlow controller (os-ken-manager / ryu-manager) locally.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG_DIR="${REPO_ROOT}/logs"
@@ -27,7 +27,7 @@ AI_PORT="${SDN_IDS_AI_PORT:-5000}"
 READY_URL="http://${AI_HOST}:${AI_PORT}/readyz"
 READY_TIMEOUT_SEC="${SDN_IDS_READY_TIMEOUT_SEC:-30}"
 
-echo "[*] Starting sdn-ids-ai on ${AI_HOST}:${AI_PORT}..."
+echo "[*] Starting sdn-ids-ai (production single-worker WSGI) on ${AI_HOST}:${AI_PORT}..."
 sdn-ids-ai > "${LOG_DIR}/ai_engine.log" 2>&1 &
 AI_PID=$!
 echo "${AI_PID}" > "${LOG_DIR}/ai_engine.pid"
@@ -56,15 +56,11 @@ fi
 
 OF_PORT="${SDN_IDS_OF_PORT:-6653}"
 echo "[+] sdn-ids-ai is ready (PID=${AI_PID})."
-echo "[*] Starting ryu-manager (OpenFlow ${OF_PORT}, WSAPI 127.0.0.1:8080)..."
-ryu-manager \
+echo "[*] Starting sdn-ids-controller (OpenFlow ${OF_PORT})..."
+sdn-ids-controller \
   --ofp-tcp-listen-port "${OF_PORT}" \
-  --wsapi-host 127.0.0.1 \
-  --wsapi-port 8080 \
-  ryu.app.ofctl_rest \
-  sdn_ids.controller.app \
   > "${LOG_DIR}/controller.log" 2>&1 &
-RYU_PID=$!
-echo "${RYU_PID}" > "${LOG_DIR}/controller.pid"
+CTRL_PID=$!
+echo "${CTRL_PID}" > "${LOG_DIR}/controller.pid"
 
-echo "[+] Controller started (PID=${RYU_PID}). Logs: ${LOG_DIR}/"
+echo "[+] Controller started (PID=${CTRL_PID}). Logs: ${LOG_DIR}/"

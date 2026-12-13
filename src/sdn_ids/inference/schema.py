@@ -6,7 +6,7 @@ from collections.abc import Mapping
 import ipaddress
 import math
 import re
-from typing import Any, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 from sdn_ids.common.constants import FEATURE_COLUMNS
 
@@ -27,7 +27,9 @@ def _is_valid_feature_number(value: Any) -> bool:
     )
 
 
-def validate_detect_payload(payload: Any) -> Tuple[bool, str]:
+def validate_detect_payload(
+    payload: Any, expected_columns: Optional[Sequence[str]] = None
+) -> Tuple[bool, str]:
     """Validate ``/detect`` JSON body; returns ``(True, '')`` or ``(False, reason)``."""
     if not isinstance(payload, Mapping):
         return False, "Request body must be a JSON object"
@@ -40,7 +42,8 @@ def validate_detect_payload(payload: Any) -> Tuple[bool, str]:
     if not isinstance(features, Mapping):
         return False, "'features' must be a JSON object"
 
-    for col in FEATURE_COLUMNS:
+    required_columns = FEATURE_COLUMNS if expected_columns is None else expected_columns
+    for col in required_columns:
         if col not in features:
             return False, f"Missing required feature: {col}"
         if not _is_valid_feature_number(features[col]):

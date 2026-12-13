@@ -17,7 +17,6 @@ from sdn_ids.common.logging import configure_logging
 from sdn_ids.common.model_io import ModelBundle
 from sdn_ids.controller.ai_client import AIEngineClient
 from sdn_ids.inference.app import create_app
-from sdn_ids.inference.ryu_client import RyuRestClient
 
 
 def test_ai_client_queue_full_drops_and_warns():
@@ -177,20 +176,12 @@ def flask_stub_env(monkeypatch):
 
 
 def test_inference_routes_healthz_readyz_and_detect(flask_stub_env):
-    ryu_posts = []
-    ryu_client = RyuRestClient(
-        rest_api_url="http://127.0.0.1:8080/stats/flowentry/add",
-        post_fn=lambda url, json=None, timeout=None: (
-            ryu_posts.append(json) or types.SimpleNamespace(status_code=200)
-        ),
-    )
-
     # 1) Without model bundle -> /healthz=200, /readyz=503, /detect=503
     app_unready = create_app(
         config=load_config(environ={"SDN_IDS_SECURITY__AUTH_MODE": "disabled"}),
         model_bundle=None,
-        ryu_client=ryu_client,
     )
+    assert app_unready.sdn_ids_state["ryu_client"] is None
     h_body, h_status = app_unready.routes["/healthz"]()
     assert h_status == 200
     assert h_body == {"status": "ok", "version": __version__}
@@ -202,7 +193,7 @@ def test_inference_routes_healthz_readyz_and_detect(flask_stub_env):
     _, d_status = app_unready.routes["/detect"]()
     assert d_status == 503
 
-    # 2) With verified ModelBundle -> /readyz=200, /detect=200 + narrow Ryu drop
+    # 2) With verified ModelBundle -> /readyz=200, /detect=200 synchronous v2.0 contract
     fake_bundle = ModelBundle(
         booster=types.SimpleNamespace(predict=lambda rows: [0.95]),
         manifest={"model_format": "lightgbm_text"},
@@ -214,33 +205,40 @@ def test_inference_routes_healthz_readyz_and_detect(flask_stub_env):
     app_ready = create_app(
         config=load_config(environ={"SDN_IDS_SECURITY__AUTH_MODE": "disabled"}),
         model_bundle=fake_bundle,
-        ryu_client=ryu_client,
     )
     r2_body, r2_status = app_ready.routes["/readyz"]()
     assert r2_status == 200
     assert r2_body == {
         "status": "ready",
         "model_sha256": "a" * 64,
-        "feature_count": 6,
+        "feature_count": len(FEATURE_COLUMNS),
     }
 
+    expected_match = {
+        "eth_type": 0x0800,
+        "ipv4_src": "10.0.0.1",
+        "ipv4_dst": "10.0.0.2",
+        "ip_proto": 1,
+        "icmpv4_type": 8,
+        "icmpv4_code": 0,
+    }
     flask_stub_env.request.json = {
         "dpid": 1,
         "features": {col: 100.0 for col in FEATURE_COLUMNS},
-        "match": {
-            "eth_type": 0x0800,
-            "ipv4_src": "10.0.0.1",
-            "ipv4_dst": "10.0.0.2",
-            "ip_proto": 1,
-            "icmpv4_type": 8,
-            "icmpv4_code": 0,
-        },
+        "match": expected_match,
     }
     d2_body, d2_status = app_ready.routes["/detect"]()
     assert d2_status == 200
-    assert d2_body == {"status": "success", "prediction": 1}
-    assert len(ryu_posts) == 1
-    assert ryu_posts[0]["match"]["icmpv4_type"] == 8
+    assert d2_body == {
+        "status": "success",
+        "schema_version": "2.0",
+        "prediction": 1,
+        "probability": pytest.approx(0.95),
+        "decision_band": "malicious",
+        "recommended_action": "drop",
+        "narrow_match": expected_match,
+        "drift_alert": False,
+    }
 
     # Malformed request -> 400
     flask_stub_env.request.json = ["bad"]

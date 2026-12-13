@@ -137,7 +137,13 @@ def test_hmac_e2e_client_to_inference_and_replay_and_skew(flask_sec_env):
     )
 
     res = client.process_payload(_valid_payload())
-    assert res == {"status": "success", "prediction": 1}
+    assert res is not None
+    assert res["status"] == "success"
+    assert res["schema_version"] == "2.0"
+    assert res["prediction"] == 1
+    assert res["decision_band"] == "malicious"
+    assert res["recommended_action"] == "drop"
+    assert res["narrow_match"]["icmpv4_type"] == 8
     assert len(ryu_calls) == 1
 
     # Replay same signed request (same nonce) -> 401
@@ -510,7 +516,10 @@ def test_non_mapping_headers_e2e_hmac_and_mtls(flask_sec_env):
     flask_sec_env.request.path = "/detect"
     body, status = hmac_app.routes["/detect"]()
     assert status == 200
-    assert body == {"status": "success", "prediction": 1}
+    assert body["status"] == "success"
+    assert body["schema_version"] == "2.0"
+    assert body["prediction"] == 1
+    assert body["recommended_action"] == "drop"
     assert len(ryu_calls) == 1
 
     # 2) Replay same nonce with NonMappingHeaders -> 401

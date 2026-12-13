@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Gracefully stop sdn-ids-ai and ryu-manager started by scripts/run_local.sh.
+# Gracefully stop sdn-ids-ai and OpenFlow controller started by scripts/run_local.sh.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG_DIR="${REPO_ROOT}/logs"
@@ -29,6 +29,7 @@ stop_pid_file() {
   pid="$(cat "${pid_file}")"
   if [[ -n "${pid}" ]] && kill -0 "${pid}" >/dev/null 2>&1; then
     echo "[*] Stopping ${name} (PID=${pid})..."
+    pkill -TERM -P "${pid}" >/dev/null 2>&1 || true
     kill -TERM "${pid}" >/dev/null 2>&1 || true
     for _ in {1..10}; do
       if ! kill -0 "${pid}" >/dev/null 2>&1; then
@@ -43,7 +44,7 @@ stop_pid_file() {
   rm -f "${pid_file}"
 }
 
-stop_pid_file "${LOG_DIR}/controller.pid" "ryu-manager"
+stop_pid_file "${LOG_DIR}/controller.pid" "sdn-ids-controller"
 stop_pid_file "${LOG_DIR}/ai_engine.pid" "sdn-ids-ai"
 
 if [[ "${CLEAN_MN}" -eq 1 ]]; then

@@ -6,14 +6,18 @@ import importlib
 import sys
 import time
 
+import sdn_ids.controller._of_backend as _of_backend
 import sdn_ids.controller.app as _app_mod
 
-# Reload controller.app when test harnesses replace stubbed ryu/requests modules in sys.modules
+# Reload _of_backend and controller.app when test harnesses swap os_ken/ryu/requests stubs
 if (
-    _app_mod.hub is not getattr(sys.modules.get("ryu.lib"), "hub", _app_mod.hub)
+    _of_backend._is_backend_stale()
+    or _app_mod.hub is not _of_backend.hub
+    or _app_mod.icmp is not _of_backend.icmp
+    or _app_mod.OFControllerApp is not _of_backend.OFControllerApp
     or _app_mod.requests is not sys.modules.get("requests", _app_mod.requests)
-    or _app_mod.icmp is not sys.modules.get("ryu.lib.packet.icmp", _app_mod.icmp)
 ):
+    _of_backend = importlib.reload(_of_backend)
     _app_mod = importlib.reload(_app_mod)
 
 from sdn_ids.controller.app import (  # noqa: E402

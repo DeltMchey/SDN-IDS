@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import math
 from typing import Any, Dict, Optional, Tuple
 
 import lightgbm as lgb
@@ -46,6 +47,9 @@ class TrainingResult:
     dataset_summary: Dict[str, Any]
     decision_threshold: float
     smote_backend: str
+    threshold_suspect: float = 0.50
+    threshold_block: float = 0.85
+    drift_baseline: Optional[Dict[str, Any]] = None
 
 
 def split_dataset(
@@ -172,14 +176,61 @@ def evaluate_predictions(
     }
 
 
+def compute_drift_baseline(
+    X_train_raw: pd.DataFrame,
+    baseline_positive_rate: float,
+    threshold_suspect: float = 0.50,
+    laplace_eps: float = 1e-4,
+) -> Dict[str, Any]:
+    """Build 10-quantile deduplicated PSI bin baselines strictly from pre-SMOTE ``X_train``."""
+    features_baseline: Dict[str, Dict[str, Any]] = {}
+    quantiles = [0.1 * idx for idx in range(1, 10)]
+
+    for col in X_train_raw.columns:
+        values = X_train_raw[col].to_numpy(dtype=float)
+        if len(values) == 0:
+            bin_edges = [0.0]
+            expected_ratios = [0.5, 0.5]
+        else:
+            raw_cuts = np.quantile(values, quantiles)
+            bin_edges = sorted({float(x) for x in raw_cuts if math.isfinite(float(x))})
+            num_bins = len(bin_edges) + 1
+            if bin_edges:
+                bin_indices = np.searchsorted(
+                    np.asarray(bin_edges, dtype=float), values, side="right"
+                )
+                counts = np.bincount(bin_indices, minlength=num_bins).astype(float)
+            else:
+                counts = np.array([float(len(values))], dtype=float)
+            smoothed = counts + float(laplace_eps)
+            expected_ratios = [float(x) for x in (smoothed / np.sum(smoothed))]
+
+        features_baseline[str(col)] = {
+            "bin_edges": bin_edges,
+            "expected_ratios": expected_ratios,
+        }
+
+    return {
+        "version": "1.0",
+        "laplace_eps": float(laplace_eps),
+        "threshold_suspect": float(threshold_suspect),
+        "baseline_positive_rate": float(baseline_positive_rate),
+        "sample_count": int(len(X_train_raw)),
+        "features": features_baseline,
+    }
+
+
 def train_and_evaluate(
     df: pd.DataFrame,
     config: Optional[TrainingConfig] = None,
-    decision_threshold: float = 0.5,
+    decision_threshold: float = 0.50,
+    threshold_suspect: float = 0.50,
+    threshold_block: float = 0.85,
     resampler: Optional[Any] = None,
 ) -> TrainingResult:
     """Run leakage-free 70/15/15 split, train-only SMOTE, LightGBM fit, and Holdout evaluation."""
     cfg = TrainingConfig() if config is None else config
+    cfg.validate()
     X = df[list(FEATURE_COLUMNS)]
     y = df["Label"].astype(int)
 
@@ -191,23 +242,60 @@ def train_and_evaluate(
         resampler=resampler,
     )
 
-    hyperparameters: Dict[str, Any] = {
+    subsample_freq = 1 if float(cfg.subsample) < 1.0 else 0
+    fit_hyperparameters: Dict[str, Any] = {
         "boosting_type": "gbdt",
         "objective": "binary",
         "learning_rate": float(cfg.learning_rate),
-        "num_leaves": 31,
-        "max_depth": 5,
+        "num_leaves": int(cfg.num_leaves),
+        "max_depth": int(cfg.max_depth),
+        "min_child_samples": int(cfg.min_child_samples),
+        "subsample": float(cfg.subsample),
+        "subsample_freq": int(subsample_freq),
+        "colsample_bytree": float(cfg.colsample_bytree),
+        "reg_lambda": float(cfg.reg_lambda),
         "n_estimators": int(cfg.n_estimators),
         "random_state": int(cfg.random_state),
         "n_jobs": 1,
         "verbose": -1,
     }
 
-    clf = lgb.LGBMClassifier(**hyperparameters)
-    clf.fit(X_train_res, y_train_res)
+    clf = lgb.LGBMClassifier(**fit_hyperparameters)
+    use_early_stopping = (
+        int(cfg.early_stopping_rounds) > 0
+        and len(splits.X_val) >= 20
+        and int(splits.y_val.nunique()) >= 2
+    )
+    if use_early_stopping:
+        clf.fit(
+            X_train_res,
+            y_train_res,
+            eval_set=[(splits.X_val, splits.y_val)],
+            eval_metric="binary_logloss",
+            callbacks=[
+                lgb.early_stopping(
+                    stopping_rounds=int(cfg.early_stopping_rounds),
+                    verbose=False,
+                )
+            ],
+        )
+    else:
+        clf.fit(X_train_res, y_train_res)
+
+    hyperparameters: Dict[str, Any] = dict(fit_hyperparameters)
+    hyperparameters["early_stopping_rounds"] = int(cfg.early_stopping_rounds)
+    raw_best_iter = getattr(clf, "best_iteration_", None)
+    if raw_best_iter is not None and int(raw_best_iter) > 0:
+        hyperparameters["best_iteration"] = int(raw_best_iter)
 
     val_prob = clf.predict_proba(splits.X_val)[:, 1]
     val_roc_auc = float(roc_auc_score(splits.y_val.to_numpy(dtype=int), val_prob))
+    baseline_positive_rate = float(np.mean(val_prob >= float(threshold_suspect)))
+    drift_baseline = compute_drift_baseline(
+        splits.X_train,
+        baseline_positive_rate=baseline_positive_rate,
+        threshold_suspect=float(threshold_suspect),
+    )
 
     test_prob = clf.predict_proba(splits.X_test)[:, 1]
     metrics_test = evaluate_predictions(
@@ -218,6 +306,9 @@ def train_and_evaluate(
 
     dataset_summary = {
         "total_rows": int(len(df)),
+        "unidirectional_canonicalized_rows": int(
+            df.attrs.get("unidirectional_canonicalized_rows", 0)
+        ),
         "train_rows_before_smote": int(len(splits.X_train)),
         "train_rows_after_smote": int(len(X_train_res)),
         "val_rows": int(len(splits.X_val)),
@@ -252,4 +343,7 @@ def train_and_evaluate(
         dataset_summary=dataset_summary,
         decision_threshold=float(decision_threshold),
         smote_backend=smote_backend,
+        threshold_suspect=float(threshold_suspect),
+        threshold_block=float(threshold_block),
+        drift_baseline=drift_baseline,
     )

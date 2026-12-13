@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sdn-ids"
-version = "0.2.0"
+version = "0.3.0"
 description = "Decoupled SDN L4 Intrusion Detection and Multi-Layer Defense System"
 readme = "README.md"
 requires-python = ">=3.8,<3.14"
@@ -18,8 +18,13 @@ dependencies = [
 
 [project.optional-dependencies]
 controller = [
-    "ryu==4.34",
-    "eventlet==0.30.2",
+    "os-ken>=2.8.0,<4.0.0; python_version >= '3.10'",
+    "ryu==4.34; python_version < '3.10'",
+    "eventlet==0.30.2; python_version < '3.10'",
+]
+wsgi = [
+    "gunicorn>=22.0,<24.0; os_name == 'posix'",
+    "waitress>=2.1.2,<4.0",
 ]
 training = [
     "pandas>=2.0,<3.0",
@@ -42,6 +47,7 @@ sdn-ids-controller = "sdn_ids.controller.cli:main"
 sdn-ids-ai = "sdn_ids.inference.app:main"
 sdn-ids-train = "sdn_ids.training.cli:main"
 sdn-ids-eval = "sdn_ids.tools.evaluate_plots:main"
+sdn-ids-robustness = "sdn_ids.tools.robustness:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

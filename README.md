@@ -1,37 +1,54 @@
-# SDN-IDS
+# SDN-IDS (`v0.3.0`)
 
-基于 **Ryu (OpenFlow 1.3) + Flask + LightGBM** 的单域 SDN 入侵检测与自动阻断系统。
+基于 **OS-Ken / Ryu (OpenFlow 1.3) + Production WSGI (Flask/Gunicorn/Waitress) + Native LightGBM** 的解耦式 SDN 多层入侵检测、分级限速与自适应抗饱和防御系统。
 
-项目采用控制平面与推理平面解耦的分进程架构：Ryu 负责南向流表下发、三级防御前两级快速拦截与 OpenFlow 流统计采集，独立 Flask 推理服务负责 6 维流统计特征的原生 LightGBM 实时二分类并通过 Ryu REST API 下发窄匹配临时阻断流表。
+`v0.3.0` 完成控制面与推理面全面架构升级：迁移至支持 Python 3.10–3.13 的 **`os-ken` 主栈**（保留 `_of_backend.py` 薄回退层兼容 Python 3.8 `ryu==4.34`），**彻底废除无鉴权的 `:8080` `ofctl_rest` 北向写端口**，实现 `/detect` v2.0 同步闭环与控制器本地二次窄匹配校验、OVS 南向抗饱和加固与迟滞水位自适应 `idle_timeout`、13 维 InSDN Biflow 双向特征与静默期防抖、OpenFlow 1.3 Meter 分级容错状态机、在线滑窗 PSI 概念漂移监测、离线物理约束对抗评估 CLI（`sdn-ids-robustness`）以及双端只读 Prometheus `/metrics` 可观测体系。
 
 ## 架构概览
 
 ```text
-数据平面 (Mininet / Open vSwitch)
-        │ OpenFlow 1.3 (TCP 6653)
+数据平面: Mininet / Open vSwitch 2.13+ (scripts/harden_ovs.sh)
+  ├── Controller 令牌桶限速 (rate_limit=1000 pps, burst=200) + 可选南向 OpenFlow 1.3 mTLS
+  └── Flow_Table 0 (flow_limit=4096, overflow_policy=evict, groups="NXM_OF_IN_PORT[]" 公平淘汰)
+        │
+        │ OpenFlow 1.3 (:6653 TCP/SSL — PacketIn / Multipart FlowStats / FlowMod / MeterMod / ErrorMsg)
         ▼
-控制平面 (sdn-ids-controller: ryu.app.ofctl_rest + sdn_ids.controller.app, WSAPI 127.0.0.1:8080)
-  ├── Tier 1: PacketIn 前置启发式（有界 LRU+TTL 端口扫描 / IP 横向扫描）
-  ├── Tier 2: FlowStats (3s) 慢速隐蔽流规则 + ICMP 会话关联与分片门控
-  └── Tier 3: AIEngineClient（有界队列 256 / 1x 瞬态重试 / 熔断降级 + HMAC-SHA256 签名）
-        │ HTTP + JSON + HMAC-SHA256 (127.0.0.1:5000/detect)
+控制平面: sdn-ids-controller (os-ken 主栈 / ryu 回退) | 只读指标 127.0.0.1:9108/metrics
+  ├── Tier 1: PacketIn 前置启发式（有界 LRU+TTL 扫描拦截）+ 4 元组 BiflowCorrelator 发起/响应角色关联
+  ├── Tier 2: Multipart FlowStats xid 重组 + SwitchWatermarkManager (70%/90%, 5% 迟滞自适应超时)
+  │           + 慢速隐蔽流拦截 + ICMP 会话/分片门控 (20ms 乱序吸收) + Active-Delta Gate (静默流跳过)
+  └── Tier 3: AIEngineClient (有界队列 256 / 1x 重试 / 熔断器) ──► POST /detect (HMAC-SHA256)
+                                                                      │
+        ┌─────────────────────────────────────────────────────────────┘
         ▼
-推理平面 (sdn-ids-ai: Flask + 原生 LightGBM Booster + /healthz + /readyz)
-        │ 预测为攻击 (pred == 1) -> POST /stats/flowentry/add (127.0.0.1:8080)
+推理平面: sdn-ids-ai (Gunicorn gthread / Waitress, 单进程 workers=1, threads=4) | 127.0.0.1:5000
+  ├── Native LightGBM 13-Dim Biflow Booster (SHA-256 校验, 禁 pickle/joblib)
+  ├── OnlineDriftDetector (增量滑窗 PSI + 阳性率漂移告警) + GET /healthz /readyz /metrics
+  └── Sync HTTP 200 v2.0 JSON (decision_band, recommended_action, narrow_match, drift_alert)
+        │
         ▼
-Open vSwitch 窄匹配临时 Drop 流表 (hard_timeout=60, actions=[])
+控制器本地纵深防御执行 (DispositionAndMeterManager — 零 :8080 REST 暴露)
+  ├── 二次 build_narrow_drop_match 校验（拒绝任何宽泛/篡改匹配）
+  ├── Suspect (0.50..0.85): 第 1 次防抖观测 → 第 2..3 次 OFPMeterMod (512 kbps) + prio=30000 限速流
+  │   (遇 OFPET_METER_MOD_FAILED 自动闩锁降级 narrow_drop 30s 或 skip_meter) → 第 >=4 次升级 Drop
+  └── Malicious (>= 0.85): 立即下发 prio=40000 窄 Drop (hard_timeout=60s) 并回收既有 Meter ID
 ```
 
-## 三级防御与关键参数
+## 核心防御层级与关键机制
 
-| 层级 | 触发路径 | 判定条件 / 核心机制 | 阻断流表参数 |
-|------|----------|---------------------|--------------|
-| **Tier 1 前置启发式** | `PacketIn`（TCP 主动 SYN 或 UDP，10s 滑窗，有界 4096 LRU） | 端口扫描：同源目标端口数 `> 30`；IP 扫描：同源目标 IP 数 `> 1` | `priority=45000`, `hard_timeout=60`, `actions=[]` |
-| **Tier 2 慢速流规则** | `FlowStatsReply`（每 3s 轮询，跳过 `priority=0`、`priority>=40000`、ARP/IPv6 与 `packet_count<20`） | `duration_sec > 30` 且 `avg_pkt_len < 60` 且 `0 < flow_pkts_s < 10`；ICMP 流量严格走窄 Drop | `priority=45000`, `hard_timeout=60`, `actions=[]` |
-| **Tier 3 LightGBM 推理** | `AIEngineClient` 异步 `POST /detect` | 6 维特征原生 Booster 二分类；`pred == 1` 时仅按发起者方向 + 协议（ICMP 含 `icmpv4_type`/`icmpv4_code`）构造窄 Drop，无宽匹配回退 | `priority=40000`, `hard_timeout=60`, `actions=[]` |
+| 层级 / 模块 | 触发路径 | 核心判定与容错机制 | OpenFlow 处置参数 |
+|---|---|---|---|
+| **Tier 1 扫描启发式** | `PacketIn`（10s 滑窗，4096 LRU） | 同源目标端口 `> 30` 或目标 IP `> 1` | `priority=45000`, `hard_timeout=60s`, `actions=[]` |
+| **南向水位自适应** | Multipart `FlowStatsReply` 完整快照 | `NORMAL (<70%)` → `HIGH (70%–90%, 回落 <65%)` → `CRITICAL (>=90%, 回落 <85%)`；清零非 Table-Miss L2 永久流 | IPv4 `10s → 5s → 2s`；非 IPv4 L2 `30s → 15s → 5s` |
+| **Tier 2 慢速流与静默门控** | `FlowStatsReply`（每 3s） | 慢速流：`duration > 30s & pkt_len < 60B & 0 < pps < 10`；静默门控：非首轮且 `delta_total_pkts <= 0` 跳过送检 | 慢速流 `priority=45000` Drop；静默流 `0` 误送检 |
+| **Tier 3 Suspect 分级限速** | `/detect` `0.50 <= prob < 0.85` | 第 1 次防抖；连续 `2..3` 次下发 Meter 限速；不支持 Meter 的数据面自动降级 `narrow_drop` (`30s`) | `OFPMeterMod(512kbps)` + `priority=30000`, `hard_timeout=30s` |
+| **Tier 3 Malicious / 升级阻断** | `/detect` `prob >= 0.85` 或连续可疑 `>= 4` 次 | 本地二次 `build_narrow_drop_match` 校验通过后直发窄 Drop，并回收关联 Meter ID / 分片 ICMP 状态 | `priority=40000`, `hard_timeout=60s`, `actions=[]` |
 
-- **ICMP 会话关联与分片门控**：开启 `OFPC_FRAG_NX_MATCH` 分片感知与 64-bit Cookie 标记，对双向 ICMP Echo Request/Reply 执行端点反转 + Identifier/Sequence + Payload 哈希校验与 20 ms `PendingReply` 乱序缓冲，防止大包 ICMP 攻击中受害者的正常 Echo Reply 触发误封，同时对伪造或超额回复保持 Fail-Closed；`DEAD_DISPATCHER` 断开时全量清理交换机状态。
-- **6 维模型特征**：`Flow Duration`、`Tot Fwd Pkts`、`TotLen Fwd Pkts`、`Flow Byts/s`、`Flow Pkts/s`、`Pkt Len Mean`。
+### 13 维 InSDN Biflow 特征集（离线归正与在线 L4 载荷对齐）
+
+- **离线清洗归正**：针对 CICFlowMeter v3 对部分单向洪泛记录为 `Tot Fwd Pkts == 0, Tot Bwd Pkts > 0` 的现象，训练加载器自动原地对调正反向列并置 `Down/Up Ratio = 0.0`。
+- **在线 4 元组配对与协议头扣除**：保持 4 元组转发流表抗随机源端口 `PacketIn` 风暴，通过有界 `BiflowCorrelator` 关联发起流与响应流（已关联 TCP/UDP 响应流与已验证 ICMP Echo Reply 免于单独误封），扣除协议头开销（TCP `54B`、UDP/ICMP `42B`、其他 IPv4 `34B`）对齐 L4 载荷字节，并以截断整除 `float(int(P_bwd // P_fwd))` 对齐 `Down/Up Ratio`：
+  1. `Flow Duration` ($\mu\text{s}$) · 2. `Tot Fwd Pkts` · 3. `TotLen Fwd Pkts` · 4. `Flow Byts/s` · 5. `Flow Pkts/s` · 6. `Pkt Len Mean` · 7. `Tot Bwd Pkts` · 8. `TotLen Bwd Pkts` · 9. `Fwd Pkt Len Mean` · 10. `Bwd Pkt Len Mean` · 11. `Fwd Pkts/s` · 12. `Bwd Pkts/s` · 13. `Down/Up Ratio`。
 
 ## 目录结构
 
@@ -39,120 +56,101 @@ Open vSwitch 窄匹配临时 Drop 流表 (hard_timeout=60, actions=[])
 SDN-IDS/
 ├── .env.example
 ├── .github/workflows/
-│   ├── ci.yml                     # Python 3.8 + 3.12 PR CI（AST/ruff/pytest/卫生门/pip-audit）
-│   └── e2e-mininet.yml            # 自托管 Linux+Mininet 手动触发 E2E 冒烟
-├── LICENSE
-├── README.md
-├── SECURITY.md
-├── pyproject.toml                 # sdn-ids 包与 CLI 入口定义
-├── config/default.json            # 默认 JSON 配置（可由 SDN_IDS_* 环境变量覆盖）
+│   ├── ci.yml                     # Python 3.8 + 3.12 双矩阵 CI（Py3.12 真实安装并 pip-audit os-ken）
+│   └── e2e-mininet.yml            # 自托管 Linux+Mininet OpenFlow 1.3 冒烟工作流
+├── config/default.json            # 默认 JSON 配置（支持 SDN_IDS_* 环境变量覆盖与旧键兼容忽略）
 ├── deploy/
-│   ├── Dockerfile.controller
-│   ├── Dockerfile.inference
-│   └── docker-compose.yml         # 可选控制+推理容器编排（Mininet/OVS 位于宿主机）
+│   ├── Dockerfile.controller      # Python 3.12-slim + os-ken（暴露 6653 / 9108，零 8080）
+│   ├── Dockerfile.inference       # Python 3.12-slim + 生产单进程 WSGI（暴露 5000）
+│   └── docker-compose.yml
 ├── scripts/
-│   ├── setup_ubuntu.sh            # Ubuntu 20.04/22.04 环境检查与安装
+│   ├── setup_ubuntu.sh            # Ubuntu 自动优选 Python 3.10+ (os-ken) / 回退 3.8 (ryu)
+│   ├── harden_ovs.sh              # OVS 幂等限速、Flow_Table 公平淘汰与南向 OpenFlow mTLS 脚本
 │   ├── download_insdn.sh          # 公开 InSDN 数据集校验与 SHA-256 记录
-│   ├── run_local.sh               # 本地一键启动 sdn-ids-ai + Ryu（含 /readyz 就绪等待）
+│   ├── run_local.sh               # 本地启动生产 WSGI sdn-ids-ai + sdn-ids-controller
 │   └── stop_local.sh              # 优雅停止本地服务（支持 --clean-mn）
-├── src/
-│   ├── sdn_ids/
-│   │   ├── common/                # config, constants, logging（脱敏）, auth（HMAC/mTLS）, model_io
-│   │   ├── controller/            # app, cli, ai_client, icmp_sessions, icmp_dataplane, heuristics, flow_stats
-│   │   ├── inference/             # app, routes, ryu_client, schema, security
-│   │   ├── training/              # dataset, pipeline（70/15/15 无泄漏 + Train-only SMOTE）, artifacts, cli
-│   │   └── tools/                 # evaluate_plots, ldos_sim（实验室护栏）
-│   ├── ids_ryu_app.py             # 向后兼容薄壳
-│   ├── icmp_sessions.py           # 向后兼容薄壳
-│   ├── ai_engine.py               # 向后兼容薄壳
-│   ├── train_lgbm.py              # 向后兼容薄壳
-│   └── tools/{gpp.py,ldos.py}     # 向后兼容薄壳
-└── tests/
+├── src/sdn_ids/
+│   ├── common/                    # config, constants, logging, auth, model_io, metrics (Prometheus 0.0.4)
+│   ├── controller/                # _of_backend, app, cli, ai_client, watermark, meter_manager,
+│   │                              # metrics_server (:9108), flow_stats (BiflowCorrelator), heuristics,
+│   │                              # icmp_sessions, icmp_dataplane
+│   ├── inference/                 # app, wsgi (单进程守卫), routes (/detect v2 + /metrics), drift (PSI),
+│   │                              # schema, security, ryu_client (deprecated compat)
+│   ├── training/                  # dataset (单向归正), pipeline (pre-SMOTE PSI 基线), artifacts (v2.0), cli
+│   └── tools/                     # evaluate_plots (sdn-ids-eval), robustness (sdn-ids-robustness), ldos_sim
+└── tests/                         # 全量单元与集成测试套件（零外部守护进程依赖、零 sys.modules 泄漏）
 ```
 
 ## 安装与环境准备
 
-实机验证环境：**Ubuntu 20.04/22.04 LTS + Python 3.8+ + Ryu 4.34 + Open vSwitch 2.13+ + Mininet 2.3+**。
+支持 **Python 3.10–3.13（推荐，原生 `os-ken` + `gunicorn`/`waitress`）** 及 **Ubuntu 20.04 Python 3.8（自动回退 `ryu==4.34`）**：
 
 ```bash
-# Ubuntu 裸机/VM 一键检查与安装
+# Ubuntu 一键检查与安装（自动探测 Python 3.12/3.11/3.10 -> os-ken，回退 Python 3.8 -> ryu）
 bash scripts/setup_ubuntu.sh
 source .venv/bin/activate
 ```
 
-或通过 `pyproject.toml` 按需安装分层依赖：
+或按需分层安装：
 
 ```bash
-pip install -e "."                        # 推理核心（Flask, requests, lightgbm, numpy）
-pip install -e ".[controller]"            # + Ryu 4.34 / eventlet（需 Python 3.8）
-pip install -e ".[training]"              # + pandas / scikit-learn / imbalanced-learn
-pip install -e ".[tools,dev]"             # + 绘图、仿真、pytest / ruff / pip-audit
+pip install -e ".[wsgi]"                        # 推理核心 + 生产 WSGI (gunicorn / waitress)
+pip install -e ".[controller]"                  # 控制平面 (Py>=3.10 自动装 os-ken; Py<3.10 装 ryu==4.34)
+pip install -e ".[training,tools,dev]"          # 训练、对抗评估、绘图、pytest / ruff / pip-audit
 ```
 
-## 无泄漏训练与原生模型导出
+## 无泄漏 13 维训练、评估与物理约束对抗评测
 
-本仓库**不包含**任何原始数据集或 `.pkl`/`.joblib` 模型文件，推理服务默认拒绝加载 `pickle`/`joblib` 工件。
-
-1. 获取公开 **InSDN** 数据集并将 `Normal_data.csv`、`OVS.csv`、`metasploitable-2.csv` 放入 `dataset/`，执行校验：
+1. 校验公开 **InSDN** 数据集（`Normal_data.csv`、`OVS.csv`、`metasploitable-2.csv`）：
    ```bash
    bash scripts/download_insdn.sh dataset
    ```
-2. 执行无泄漏训练（分层 `70% Train / 15% Val / 15% Test`，**仅在 Train 折执行 SMOTE**）并导出原生 `model.txt` + `model_manifest.json`（含 SHA-256 与 `atol=1e-12` 等价性验证）：
+2. 执行无泄漏训练（单向归正清洗 → 分层 `70/15/15` → pre-SMOTE 10 分位 PSI 基准提取 → 仅 Train 折 SMOTE → 导出 `schema_version="2.0"` `model.txt` + `model_manifest.json` + `atol=1e-12` 等价校验）：
    ```bash
    sdn-ids-train --data-dir dataset --output-dir artifacts/model --verify-equivalence
    ```
-3. 基于已导出的原生模型工件执行评估与绘图（不再重新训练）：
+3. 生成 Holdout Test 评估图表与离线二维物理约束对抗鲁棒性报告（包长填充 `0..512 B/pkt`，严守 `<= 1460 B/pkt` 上限 × 速率拉伸 `1.0x..10.0x`，对比纯模型逃逸率与叠加 Tier 2 后的系统净逃逸率）：
    ```bash
    sdn-ids-eval --manifest artifacts/model/model_manifest.json --data-dir dataset --output-dir artifacts/plots
+   sdn-ids-robustness --manifest artifacts/model/model_manifest.json --data-dir dataset --output-dir artifacts/robustness
    ```
 
-## 配置与本地一键启停
+## 南向 OVS 加固、本地启停与可观测指标
 
-1. 复制 `.env.example` 为 `.env` 并生成强随机 `SDN_IDS_HMAC_SECRET`：
+1. 配置 `.env` 并启动生产 WSGI 推理服务与 OpenFlow 控制器：
    ```bash
    cp .env.example .env
-   python3 -c "import secrets; print(secrets.token_hex(32))"
-   ```
-2. 一键启动推理服务（等待 `GET /readyz` 就绪）与 Ryu 控制器：
-   ```bash
+   # 编辑 .env 填入 python3 -c "import secrets; print(secrets.token_hex(32))" 生成的 SDN_IDS_HMAC_SECRET
    bash scripts/run_local.sh
    ```
-3. 启动 Mininet 实验拓扑：
+2. 启动 Mininet OpenFlow 1.3 拓扑并对交换机施加南向抗饱和加固（幂等无孤儿表）：
    ```bash
    sudo mn --topo single,3 --mac --switch ovsk,protocols=OpenFlow13 --controller remote,ip=127.0.0.1,port=6653
+   sudo bash scripts/harden_ovs.sh --bridge s1 --rate-limit 1000 --burst-limit 200 --flow-limit 4096
+   sudo bash scripts/harden_ovs.sh --bridge s1 --verify
    ```
-4. 停止服务（可附加 `--clean-mn` 清理 Mininet 拓扑）：
+   如需开启南向 OpenFlow 1.3 双向 TLS，可在仓库外目录初始化 PKI（例如 `sudo bash scripts/harden_ovs.sh --init-pki /etc/sdn-ids/pki --bridge s1 --enable-tls --controller-ip 127.0.0.1 --port 6653`）并在 `.env` 中开启 `SDN_IDS_TLS_ENABLED=true`。
+3. 抓取双端 Prometheus `0.0.4` 实时监控指标：
+   ```bash
+   curl -fsS http://127.0.0.1:5000/metrics   # 推理延迟直方图、分级决策计数、401 细分原因、13 维 PSI 漂移与模型指纹
+   curl -fsS http://127.0.0.1:9108/metrics   # 控制器 AI 队列/熔断、静默跳过数、活跃 Meter/降级计数、流表水位与自适应超时
+   ```
+4. 停止服务：
    ```bash
    bash scripts/stop_local.sh --clean-mn
    ```
 
-也可直接调用各 CLI 入口：`sdn-ids-ai --config config/default.json`、`sdn-ids-controller --config config/default.json`。
+## `v0.3.0` 发布质量门（Release Gate `L1-09`）
 
-## 可选容器化部署
+- **离线泛化质量门**：公开 InSDN Holdout Test `ROC-AUC >= 0.990`、`Recall >= 0.980`、`FPR <= 0.010`，原生 `Booster` 等价误差 `max_abs_diff <= 1e-12`。
+- **控制面与数据面安全门**：业务模块零直接 `import ryu`，`:8080` 零监听，控制器只读 `:9108` 写方法返回 `405`，`HMAC` 模式下多进程 WSGI (`workers > 1`) 100% 启动期 fail-fast 阻断。
+- **在线性能与零误封门**：受害者/服务端正常响应流（ICMP Echo Reply 及 TCP/UDP 关联响应流）与静默期老化流误封率 `= 0%`，本地 `/detect` v2.0 同步推理延迟 `p95 <= 15 ms`。
 
-`deploy/docker-compose.yml` 提供控制平面与推理平面的可选容器编排（Mininet 与 Open vSwitch 依赖 Linux 内核网络命名空间，仍在宿主机 Linux/VM 运行并连接 `127.0.0.1:6653`）：
-
-```bash
-export SDN_IDS_HMAC_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-docker compose -f deploy/docker-compose.yml up --build -d
-```
-
-## 自动化测试与 CI
-
-本地运行全量测试（无需真实 OVS/Ryu）：
+## 自动化测试与许可证
 
 ```bash
 pytest -p no:cacheprovider -v
 ```
 
-GitHub Actions（`.github/workflows/ci.yml`）在每次 `push` / `pull_request` 上自动执行 **Python 3.8 (`ubuntu-22.04`) + Python 3.12 (`ubuntu-latest`)** 双矩阵验证：Python 3.8 AST 与 `py_compile` 检查、`ruff check`、`pytest`、仓库卫生门（禁止 `.pkl`/`.joblib` 与 `>5 MiB` 文件）及 `pip-audit` 依赖扫描。
-
-## 首版覆盖范围与已知限制
-
-- **首版覆盖**：单域单控制器 OpenFlow 1.3 环境下的 Tier 1 扫描/横向探测阻断、Tier 2 慢速隐蔽流与 ICMP 会话关联/分片门控、Tier 3 6 维流统计 LightGBM 实时推理与窄 Drop、HMAC/mTLS 接口加固与熔断降级。
-- **已知限制（LDoS AI 漏报）**：低速率脉冲型 LDoS（Shrew）流量在 3s 粗粒度流统计窗口下的 6 维特征与正常突发流量高度重叠，Tier 3 LightGBM 模型对低速率脉冲 LDoS 仍存在一定漏报风险；生产中需结合 Tier 1/Tier 2 启发式阈值调优或引入更细粒度时序特征进一步收敛。
-
-## 安全与许可证
-
-- 信任边界、鉴权、模型完整性校验与漏洞报告说明见 [SECURITY.md](SECURITY.md)。
+- 信任边界、鉴权策略、南向加固护栏与漏洞披露规范详见 [SECURITY.md](SECURITY.md)。
 - 源代码采用 [Apache License 2.0](LICENSE) 许可协议。

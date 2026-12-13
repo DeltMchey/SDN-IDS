@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from sdn_ids.common.config import TrainingConfig
-from sdn_ids.common.constants import FEATURE_COLUMNS
+from sdn_ids.common.constants import FEATURE_COLUMNS, LEGACY_6_FEATURE_COLUMNS
 from sdn_ids.common.model_io import (
     ModelIntegrityError,
     UnsafeModelFormatError,
@@ -26,13 +26,24 @@ def _write_synthetic_insdn_csvs(data_dir: Path) -> None:
 
     def _make_rows(n: int, is_attack: bool, label_val: object) -> pd.DataFrame:
         shift = 500.0 if is_attack else 10.0
+        fwd_pkts = rng.uniform(5, 25, size=n) + (200.0 if is_attack else 0.0)
+        bwd_pkts = np.zeros(n) if is_attack else rng.uniform(5, 25, size=n)
+        fwd_len = rng.uniform(60, 500, size=n) + shift * 5
+        bwd_len = np.zeros(n) if is_attack else rng.uniform(60, 500, size=n)
         data = {
             "Flow Duration": rng.uniform(100, 1000, size=n) + shift * 10,
-            "Tot Fwd Pkts": rng.uniform(1, 20, size=n) + (200.0 if is_attack else 0.0),
-            "TotLen Fwd Pkts": rng.uniform(60, 500, size=n) + shift * 5,
+            "Tot Fwd Pkts": fwd_pkts,
+            "TotLen Fwd Pkts": fwd_len,
             "Flow Byts/s": rng.uniform(100, 5000, size=n) + shift * 20,
             "Flow Pkts/s": rng.uniform(1, 50, size=n) + (300.0 if is_attack else 0.0),
             "Pkt Len Mean": rng.uniform(40, 120, size=n) + (400.0 if is_attack else 0.0),
+            "Tot Bwd Pkts": bwd_pkts,
+            "TotLen Bwd Pkts": bwd_len,
+            "Fwd Pkt Len Mean": fwd_len / fwd_pkts,
+            "Bwd Pkt Len Mean": np.where(bwd_pkts > 0, bwd_len / np.maximum(1.0, bwd_pkts), 0.0),
+            "Fwd Pkts/s": rng.uniform(1, 40, size=n) + (300.0 if is_attack else 0.0),
+            "Bwd Pkts/s": np.zeros(n) if is_attack else rng.uniform(1, 40, size=n),
+            "Down/Up Ratio": np.floor(bwd_pkts / fwd_pkts),
             "Label": [label_val] * n,
         }
         return pd.DataFrame(data)
@@ -213,3 +224,140 @@ def test_model_io_rejects_unsafe_formats_traversal_and_tampering(tmp_path):
     )
     with pytest.raises(ModelIntegrityError):
         load_model_bundle(bad_thresh, booster_loader=lambda p: object())
+
+    # 7) Backward compatibility: explicit schema_version="1" loads legacy 6-dim manifests cleanly
+    v1_manifest = tmp_path / "v1_manifest.json"
+    v1_manifest.write_text(
+        json.dumps(
+            {
+                **base_manifest,
+                "schema_version": "1",
+                "feature_columns": list(LEGACY_6_FEATURE_COLUMNS),
+            }
+        ),
+        encoding="utf-8",
+    )
+    v1_bundle = load_model_bundle(v1_manifest, booster_loader=lambda p: object())
+    assert v1_bundle.schema_version == "1"
+    assert v1_bundle.feature_columns == LEGACY_6_FEATURE_COLUMNS
+    assert v1_bundle.drift_baseline is None
+
+
+def test_training_config_defaults_and_validation():
+    from sdn_ids.common.config import load_config
+
+    cfg = load_config(environ={}).training
+    assert cfg.n_estimators == 600
+    assert cfg.learning_rate == pytest.approx(0.05)
+    assert cfg.num_leaves == 63
+    assert cfg.max_depth == -1
+    assert cfg.min_child_samples == 20
+    assert cfg.subsample == pytest.approx(0.8)
+    assert cfg.colsample_bytree == pytest.approx(0.8)
+    assert cfg.reg_lambda == pytest.approx(1.0)
+    assert cfg.early_stopping_rounds == 50
+
+    # Valid boundary overrides
+    valid = TrainingConfig(
+        n_estimators=100,
+        num_leaves=2,
+        max_depth=-1,
+        min_child_samples=1,
+        subsample=1.0,
+        colsample_bytree=1.0,
+        reg_lambda=0.0,
+        early_stopping_rounds=0,
+    )
+    valid.validate()
+    TrainingConfig(max_depth=6).validate()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_depth": 0},
+        {"max_depth": -2},
+        {"max_depth": True},
+        {"num_leaves": 1},
+        {"num_leaves": 0},
+        {"min_child_samples": 0},
+        {"subsample": 0.0},
+        {"subsample": -0.5},
+        {"subsample": 1.01},
+        {"subsample": float("nan")},
+        {"colsample_bytree": 0.0},
+        {"colsample_bytree": 1.1},
+        {"reg_lambda": -0.01},
+        {"reg_lambda": float("inf")},
+        {"early_stopping_rounds": -1},
+    ],
+)
+def test_training_config_rejects_invalid_hyperparameters(kwargs):
+    cfg = TrainingConfig(**kwargs)
+    with pytest.raises(ValueError):
+        cfg.validate()
+
+
+def test_early_stopping_records_best_iteration_and_preserves_exact_booster_parity(tmp_path):
+    from sdn_ids.training.artifacts import (
+        export_model_artifacts,
+        verify_booster_equivalence,
+    )
+    from sdn_ids.training.dataset import load_insdn_dataset
+    from sdn_ids.training.pipeline import train_and_evaluate
+
+    data_dir = tmp_path / "data"
+    out_dir = tmp_path / "artifacts"
+    data_dir.mkdir()
+    _write_synthetic_insdn_csvs(data_dir)
+    df = load_insdn_dataset(data_dir)
+    # Inject deterministic label noise so validation binary_logloss rebounds and triggers early stopping
+    noisy_df = df.copy()
+    flip_idx = noisy_df.index[::7]
+    noisy_df.loc[flip_idx, "Label"] = 1 - noisy_df.loc[flip_idx, "Label"]
+
+    cfg = TrainingConfig(
+        random_state=42,
+        n_estimators=200,
+        learning_rate=0.2,
+        num_leaves=31,
+        max_depth=-1,
+        min_child_samples=5,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        reg_lambda=1.0,
+        early_stopping_rounds=5,
+    )
+    result = train_and_evaluate(noisy_df, config=cfg)
+
+    best_iter = result.classifier.best_iteration_
+    assert best_iter is not None and 0 < best_iter < cfg.n_estimators
+    assert result.hyperparameters["early_stopping_rounds"] == 5
+    assert result.hyperparameters["best_iteration"] == int(best_iter)
+    assert result.hyperparameters["subsample_freq"] == 1
+    assert result.hyperparameters["max_depth"] == -1
+    assert result.hyperparameters["num_leaves"] == 31
+    assert result.hyperparameters["colsample_bytree"] == pytest.approx(0.8)
+    assert result.hyperparameters["reg_lambda"] == pytest.approx(1.0)
+
+    _, manifest_path = export_model_artifacts(result, out_dir)
+    bundle = load_model_bundle(manifest_path)
+    assert bundle.booster.num_trees() == int(best_iter)
+
+    max_diff = verify_booster_equivalence(
+        result.classifier, manifest_path, result.splits.X_test, atol=0.0
+    )
+    assert max_diff == 0.0
+
+    # Disabling early stopping and subsample=1.0 sets subsample_freq=0 and trains all trees
+    cfg_no_es = TrainingConfig(
+        random_state=42,
+        n_estimators=15,
+        learning_rate=0.1,
+        subsample=1.0,
+        early_stopping_rounds=0,
+    )
+    res_no_es = train_and_evaluate(df, config=cfg_no_es)
+    assert res_no_es.hyperparameters["early_stopping_rounds"] == 0
+    assert res_no_es.hyperparameters["subsample_freq"] == 0
+    assert "best_iteration" not in res_no_es.hyperparameters

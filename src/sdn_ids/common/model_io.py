@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
 
-from sdn_ids.common.constants import FEATURE_COLUMNS
+from sdn_ids.common.constants import FEATURE_COLUMNS, LEGACY_6_FEATURE_COLUMNS
 
 UNSAFE_MODEL_EXTENSIONS = (".pkl", ".pickle", ".joblib")
 REQUIRED_MODEL_FORMAT = "lightgbm_text"
@@ -33,6 +33,10 @@ class ModelBundle:
     decision_threshold: float
     model_sha256: str
     manifest_path: Path
+    schema_version: str = "2.0"
+    threshold_suspect: float = 0.50
+    threshold_block: float = 0.85
+    drift_baseline: Optional[Dict[str, Any]] = None
 
 
 def compute_file_sha256(path: Union[str, Path]) -> str:
@@ -127,10 +131,37 @@ def load_model_bundle(
         )
 
     raw_columns = manifest.get("feature_columns")
-    if not isinstance(raw_columns, list) or tuple(raw_columns) != FEATURE_COLUMNS:
+    if not isinstance(raw_columns, list):
+        raise ModelIntegrityError("Manifest 'feature_columns' must be a list of feature names")
+    col_tuple = tuple(raw_columns)
+
+    raw_schema = manifest.get("schema_version")
+    if raw_schema is None:
+        if col_tuple == FEATURE_COLUMNS:
+            schema_version = "2.0"
+        elif col_tuple == LEGACY_6_FEATURE_COLUMNS:
+            schema_version = "1"
+        else:
+            raise ModelIntegrityError(
+                f"Manifest 'feature_columns' must match 13-dim v2.0 or 6-dim v1 schema, got {raw_columns!r}"
+            )
+    elif raw_schema in (1, "1", "1.0"):
+        schema_version = "1"
+        if col_tuple != LEGACY_6_FEATURE_COLUMNS:
+            raise ModelIntegrityError(
+                f"Manifest v1 'feature_columns' must exactly match {list(LEGACY_6_FEATURE_COLUMNS)}, "
+                f"got {raw_columns!r}"
+            )
+    elif raw_schema in ("2.0", "2"):
+        schema_version = "2.0"
+        if col_tuple != FEATURE_COLUMNS:
+            raise ModelIntegrityError(
+                f"Manifest v2.0 'feature_columns' must exactly match {list(FEATURE_COLUMNS)}, "
+                f"got {raw_columns!r}"
+            )
+    else:
         raise ModelIntegrityError(
-            f"Manifest 'feature_columns' must exactly match {list(FEATURE_COLUMNS)}, "
-            f"got {raw_columns!r}"
+            f"Unsupported manifest 'schema_version': {raw_schema!r}; expected '1' or '2.0'"
         )
 
     threshold = manifest.get("decision_threshold")
@@ -143,6 +174,56 @@ def load_model_bundle(
         raise ModelIntegrityError(
             f"Manifest 'decision_threshold' must be a finite number in (0, 1), got {threshold!r}"
         )
+    decision_threshold = float(threshold)
+
+    raw_suspect = manifest.get("threshold_suspect", decision_threshold)
+    if (
+        isinstance(raw_suspect, bool)
+        or not isinstance(raw_suspect, (int, float))
+        or not math.isfinite(raw_suspect)
+        or not (0.0 < float(raw_suspect) < 1.0)
+    ):
+        raise ModelIntegrityError(
+            f"Manifest 'threshold_suspect' must be a finite number in (0, 1), got {raw_suspect!r}"
+        )
+    threshold_suspect = float(raw_suspect)
+
+    if "threshold_block" in manifest:
+        raw_block = manifest["threshold_block"]
+        if (
+            isinstance(raw_block, bool)
+            or not isinstance(raw_block, (int, float))
+            or not math.isfinite(raw_block)
+            or not (threshold_suspect <= float(raw_block) < 1.0)
+        ):
+            raise ModelIntegrityError(
+                "Manifest 'threshold_block' must satisfy threshold_suspect <= threshold_block < 1, "
+                f"got {raw_block!r}"
+            )
+        threshold_block = float(raw_block)
+    else:
+        threshold_block = max(0.85, threshold_suspect)
+        if threshold_block >= 1.0:
+            threshold_block = threshold_suspect
+
+    drift_baseline = manifest.get("drift_baseline")
+    if drift_baseline is not None:
+        if not isinstance(drift_baseline, dict) or not isinstance(
+            drift_baseline.get("features"), dict
+        ):
+            raise ModelIntegrityError(
+                "Manifest 'drift_baseline' must be a JSON object containing a 'features' mapping"
+            )
+        base_pos = drift_baseline.get("baseline_positive_rate")
+        if (
+            isinstance(base_pos, bool)
+            or not isinstance(base_pos, (int, float))
+            or not math.isfinite(base_pos)
+            or not (0.0 <= float(base_pos) <= 1.0)
+        ):
+            raise ModelIntegrityError(
+                "Manifest 'drift_baseline.baseline_positive_rate' must be a finite number in [0, 1]"
+            )
 
     loader = _default_booster_loader if booster_loader is None else booster_loader
     booster = loader(str(model_path))
@@ -150,10 +231,14 @@ def load_model_bundle(
     return ModelBundle(
         booster=booster,
         manifest=manifest,
-        feature_columns=tuple(raw_columns),
-        decision_threshold=float(threshold),
+        feature_columns=col_tuple,
+        decision_threshold=decision_threshold,
         model_sha256=actual_sha256,
         manifest_path=mpath.resolve(),
+        schema_version=schema_version,
+        threshold_suspect=threshold_suspect,
+        threshold_block=threshold_block,
+        drift_baseline=drift_baseline,
     )
 
 

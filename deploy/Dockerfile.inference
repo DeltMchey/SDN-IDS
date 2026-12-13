@@ -12,7 +12,7 @@ COPY src ./src
 COPY config ./config
 
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir . && \
+    pip install --no-cache-dir ".[wsgi]" && \
     chown -R sdnids:sdnids /app
 
 USER sdnids

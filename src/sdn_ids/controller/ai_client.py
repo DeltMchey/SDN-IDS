@@ -91,6 +91,9 @@ class AIEngineClient:
 
         self._queue: queue.Queue = queue.Queue(maxsize=self.queue_max)
         self._dropped_count: int = 0
+        self._requests_success_count: int = 0
+        self._requests_failure_count: int = 0
+        self._requests_skipped_cb_count: int = 0
         self._consecutive_failures: int = 0
         self._degraded: bool = False
         self._degraded_until: float = 0.0
@@ -106,6 +109,18 @@ class AIEngineClient:
     @property
     def dropped_count(self) -> int:
         return self._dropped_count
+
+    @property
+    def requests_success_count(self) -> int:
+        return self._requests_success_count
+
+    @property
+    def requests_failure_count(self) -> int:
+        return self._requests_failure_count
+
+    @property
+    def requests_skipped_cb_count(self) -> int:
+        return self._requests_skipped_cb_count
 
     @property
     def consecutive_failures(self) -> int:
@@ -127,6 +142,7 @@ class AIEngineClient:
         return True, True
 
     def _record_success(self) -> None:
+        self._requests_success_count += 1
         was_degraded = self._degraded
         self._consecutive_failures = 0
         self._degraded = False
@@ -142,6 +158,7 @@ class AIEngineClient:
             )
 
     def _record_failure(self, now: float, reason: str, was_probe: bool = False) -> None:
+        self._requests_failure_count += 1
         self._probe_in_flight = False
         self._consecutive_failures += 1
         if was_probe:
@@ -180,6 +197,7 @@ class AIEngineClient:
         """Non-blocking enqueue with circuit-breaker short-circuit and bounded drop."""
         now = self._clock_fn()
         if self._degraded and now < self._degraded_until:
+            self._requests_skipped_cb_count += 1
             return False
 
         try:
@@ -208,6 +226,7 @@ class AIEngineClient:
         now = self._clock_fn()
         allowed, is_probe = self._allow_request(now)
         if not allowed:
+            self._requests_skipped_cb_count += 1
             return None
 
         max_attempts = 1 if is_probe else 2

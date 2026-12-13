@@ -1,4 +1,4 @@
-FROM python:3.8-slim
+FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -17,6 +17,6 @@ RUN pip install --no-cache-dir --upgrade pip && \
 
 USER sdnids
 
-EXPOSE 6653 8080
+EXPOSE 6653 9108
 
 ENTRYPOINT ["sdn-ids-controller"]

@@ -26,15 +26,45 @@ def test_default_json_loads_without_ryu_or_flask():
     cfg = load_config(environ={})
     assert isinstance(cfg, SDNIDSConfig)
     assert cfg.controller.ofp_listen_port == 6653
-    assert cfg.controller.wsapi_host == "127.0.0.1"
-    assert cfg.controller.wsapi_port == 8080
     assert cfg.controller.max_scan_tracker_entries == 4096
     assert cfg.controller.max_flow_history_entries == 10000
     assert cfg.inference.port == 5000
+    assert cfg.inference.threshold_suspect == pytest.approx(0.50)
+    assert cfg.inference.threshold_block == pytest.approx(0.85)
     assert cfg.logging.level == "INFO"
     assert cfg.logging.format == "json"
+    assert "os_ken" not in sys.modules
     assert "ryu" not in sys.modules
     assert "flask" not in sys.modules
+
+
+def test_deprecated_v02_wsapi_and_ryu_rest_keys_are_ignored_gracefully(tmp_path):
+    legacy_file = tmp_path / "legacy_v02.json"
+    legacy_file.write_text(
+        json.dumps(
+            {
+                "controller": {"wsapi_host": "127.0.0.1", "wsapi_port": 8080},
+                "inference": {
+                    "ryu_rest_api": "http://127.0.0.1:8080/stats/flowentry/add",
+                    "ryu_request_timeout_sec": 2.0,
+                    "threshold_suspect": 0.45,
+                    "threshold_block": 0.80,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(
+        config_path=legacy_file,
+        environ={
+            "SDN_IDS_RYU_REST_URL": "http://controller:8080/stats/flowentry/add",
+            "SDN_IDS_WSAPI_PORT": "8080",
+            "SDN_IDS_CONTROLLER__WSAPI_HOST": "0.0.0.0",
+            "SDN_IDS_INFERENCE__RYU_REST_API": "http://127.0.0.1:8080",
+        },
+    )
+    assert cfg.inference.threshold_suspect == pytest.approx(0.45)
+    assert cfg.inference.threshold_block == pytest.approx(0.80)
 
 
 def test_config_precedence_file_and_env_overrides(tmp_path):
@@ -73,7 +103,12 @@ def test_config_precedence_file_and_env_overrides(tmp_path):
     "env_overrides",
     [
         {"SDN_IDS_CONTROLLER__OFP_LISTEN_PORT": "0"},
-        {"SDN_IDS_CONTROLLER__WSAPI_PORT": "70000"},
+        {"SDN_IDS_INFERENCE__THRESHOLD_SUSPECT": "0.0"},
+        {"SDN_IDS_INFERENCE__THRESHOLD_BLOCK": "1.0"},
+        {
+            "SDN_IDS_INFERENCE__THRESHOLD_SUSPECT": "0.90",
+            "SDN_IDS_INFERENCE__THRESHOLD_BLOCK": "0.85",
+        },
         {"SDN_IDS_CONTROLLER__AI_REQUEST_TIMEOUT_SEC": "-1.0"},
         {"SDN_IDS_CONTROLLER__AI_ENGINE_URL": "ftp://127.0.0.1/detect"},
         {"SDN_IDS_CONTROLLER__MAX_SCAN_TRACKER_ENTRIES": "0"},

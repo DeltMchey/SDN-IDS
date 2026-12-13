@@ -22,12 +22,12 @@ jobs:
           sdn-ids-controller --help
           sdn-ids-ai --help
 
-      - name: Start SDN-IDS Ryu controller on OpenFlow 6653
+      - name: Start SDN-IDS OpenFlow 1.3 controller on port 6653
         env:
           SDN_IDS_SECURITY__AUTH_MODE: disabled
         run: |
           mkdir -p logs
-          sdn-ids-controller --ofp-tcp-listen-port 6653 --wsapi-host 127.0.0.1 --wsapi-port 8080 \
+          sdn-ids-controller --ofp-tcp-listen-port 6653 \
             > logs/e2e_controller.log 2>&1 &
           echo $! > logs/e2e_controller.pid
           sleep 3

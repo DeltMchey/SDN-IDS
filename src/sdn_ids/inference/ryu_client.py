@@ -1,4 +1,9 @@
-"""Ryu northbound REST client for installing validated narrow drop rules."""
+"""Deprecated Ryu northbound REST client (retained only for explicit legacy compatibility).
+
+.. deprecated:: 0.3.0
+   ``POST /detect`` v2.0 returns validated ``narrow_match`` synchronously to the
+   OpenFlow controller, eliminating ``ofctl_rest`` and port ``:8080``.
+"""
 
 from __future__ import annotations
 
@@ -24,7 +29,7 @@ def _normalize_ryu_rest_url(rest_api_url: str) -> str:
 
 
 class RyuRestClient:
-    """Posts validated directional narrow-match drop rules to Ryu's ofctl_rest API."""
+    """Deprecated client posting narrow-match drop rules to legacy ``ofctl_rest``."""
 
     def __init__(
         self,
